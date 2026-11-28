@@ -2576,16 +2576,34 @@ mod adversarial_tests {
         // never created). mklink /J handles a nonexistent target.
         let link = repo.join("dangling.txt");
         let absent_target = outside.path().join("never-created-dir");
-        let out = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&absent_target)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            _ => panic!(
-                "reparse point creation not permitted on this host; host cannot produce the required fixture"
-            ),
+        assert!(
+            !absent_target.exists(),
+            "the dangling target must be absent before fixture creation"
+        );
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&absent_target)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                _ => panic!(
+                    "reparse point creation not permitted on this host; host cannot produce the required fixture"
+                ),
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&absent_target, &link)
+                .expect("create dangling symlink fixture");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .expect("inspect dangling symlink")
+                    .file_type()
+                    .is_symlink()
+            );
         }
         assert!(
             std::fs::symlink_metadata(&link).is_ok(),

@@ -1813,13 +1813,20 @@ mod tests {
         // Deterministic structural regression for the Dispatch 337 defect:
         // the old code iterated every component, including registry.json, and
         // passed it to verify_or_create_dir(). The pure split must exclude it.
+        #[cfg(windows)]
         let relative_text = PROGRAMDATA_RELATIVE_PATH.replace('/', "\\");
+        #[cfg(windows)]
+        let invalid_directory_only = "PrometheOS\\Lite";
+        #[cfg(unix)]
+        let relative_text = PROGRAMDATA_RELATIVE_PATH.to_string();
+        #[cfg(unix)]
+        let invalid_directory_only = "PrometheOS/Lite";
         let (parents, leaf) =
             registry_path_parts(Path::new(&relative_text)).expect("split registry path");
         assert_eq!(parents, vec!["PrometheOS", "Lite", "owner-registry"]);
         assert_eq!(leaf, "registry.json");
         assert!(!parents.iter().any(|p| p == &leaf));
-        assert!(registry_path_parts(Path::new("PrometheOS\\Lite")).is_err());
+        assert!(registry_path_parts(Path::new(invalid_directory_only)).is_err());
         assert!(registry_path_parts(Path::new("registry.json")).is_err());
     }
 
