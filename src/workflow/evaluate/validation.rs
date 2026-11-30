@@ -394,6 +394,9 @@ async fn bounded_run(
         .spawn()
         .context("failed to execute validation command")?;
     let pid = child.id();
+    // Coordinate competing termination requests (cancellation vs timeout vs
+    // resource breach) so the child tree is killed exactly once.
+    let terminating = Arc::new(AtomicBool::new(false));
     // OS-enforced memory/CPU caps via a Job Object on Windows (aggregate across the
     // whole process tree). Fail closed: if limits are configured but cannot be
     // applied, the validation must not run unbounded. The job handle is retained
@@ -421,8 +424,7 @@ async fn bounded_run(
                     // live, which would make this future !Send.
                     let _ = std::process::Command::new("taskkill")
                         .args(["/F", "/PID", &win_pid.to_string()])
-                        .output();
-                    return Err(Box::new(BoundedRunError::Fatal(err)));
+                        .output();                    return Err(Box::new(BoundedRunError::Fatal(err)));
                 }
             };
             // Ownership of the job handle is transferred to the monitor thread,
@@ -501,6 +503,7 @@ async fn bounded_run(
         exceeded: Arc<AtomicBool>,
         cap: Option<u64>,
         pid: Option<u32>,
+        terminating: Arc<AtomicBool>,
     ) -> String {
         let mut stream = stream;
         let mut s = String::new();
@@ -515,7 +518,7 @@ async fn bounded_run(
                             // Stop the workload; the main select observes
                             // `exceeded` once the process tree exits.
                             if let Some(pid) = pid {
-                                kill_child_tree(pid).await;
+                                kill_child_tree(pid, &terminating).await;
                             }
                         }
                     }
@@ -533,12 +536,14 @@ async fn bounded_run(
     let out_task = {
         let total = total.clone();
         let exceeded = exceeded.clone();
-        tokio::spawn(read_bounded(stdout, total, exceeded, cap, pid))
+        let terminating = terminating.clone();
+        tokio::spawn(read_bounded(stdout, total, exceeded, cap, pid, terminating))
     };
     let err_task = {
         let total = total.clone();
         let exceeded = exceeded.clone();
-        tokio::spawn(read_bounded(stderr, total, exceeded, cap, pid))
+        let terminating = terminating.clone();
+        tokio::spawn(read_bounded(stderr, total, exceeded, cap, pid, terminating))
     };
 
     // Race the process exit against cancellation and the wall-clock timeout.
@@ -565,16 +570,16 @@ async fn bounded_run(
             Ok(status.code())
         }
         _ = token.cancelled() => {
-            if let Some(pid) = pid {
-                kill_child_tree(pid).await;
+            if let Some(pid) = pid && !terminating.swap(true, Ordering::SeqCst) {
+                kill_child_tree(pid, &terminating).await;
             }
             Err(Box::new(BoundedRunError::Fatal(anyhow!(
                 "validation cancelled by user request"
             ))))
         }
         _ = maybe_timeout(timeout_arm), if timeout_arm.is_some() => {
-            if let Some(pid) = pid {
-                kill_child_tree(pid).await;
+            if let Some(pid) = pid && !terminating.swap(true, Ordering::SeqCst) {
+                kill_child_tree(pid, &terminating).await;
             }
             let secs = limits.validation_timeout.map(|d| d.as_secs()).unwrap_or(0);
             Err(Box::new(BoundedRunError::ResourceExceeded(ResourceExceeded {
@@ -590,18 +595,27 @@ async fn bounded_run(
         }
     };
 
-    // Stop the aggregate monitor and collect its verdict.
+    // Stop the aggregate monitor and collect its verdict with a bounded wait.
     monitor_done.store(true, Ordering::SeqCst);
     if let Some(h) = monitor_handle {
-        let _ = h.join();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || h.join()),
+        )
+        .await;
     }
     let monitor_kind = monitor_kind.load(Ordering::SeqCst);
 
-    // Drain the bounded readers so partial output survives resource breaches and
-    // timeouts (the pipes close once the tree is killed). Diagnostics are
-    // redacted later by the caller before they become persisted evidence.
-    let out = out_task.await.unwrap_or_default();
-    let err = err_task.await.unwrap_or_default();
+    // Drain the bounded readers with a bounded wait so a surviving descendant
+    // cannot hang the run forever. Partial output survives on timeout.
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(5), out_task).await {
+        Ok(Ok(s)) => s,
+        _ => String::new(),
+    };
+    let err = match tokio::time::timeout(std::time::Duration::from_secs(5), err_task).await {
+        Ok(Ok(s)) => s,
+        _ => String::new(),
+    };
 
     if monitor_kind != 0 {
         // The aggregate monitor caught a process-tree breach; report it precisely
@@ -1150,7 +1164,12 @@ fn validation_shell_async(command: &str) -> AsyncCommand {
 /// negative pid reaches the shell and every descendant. On windows `taskkill
 /// /T` kills the tree. `kill_on_drop` on the spawned child cleans up the
 /// `Child` handle itself once its waiter task is aborted.
-async fn kill_child_tree(pid: u32) {
+async fn kill_child_tree(pid: u32, terminating: &Arc<AtomicBool>) {
+    if terminating.swap(true, Ordering::SeqCst) {
+        // Already terminating; do not issue a duplicate kill.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        return;
+    }
     #[cfg(unix)]
     {
         // SAFETY: kill with SIGKILL on a process group we just created.
@@ -1160,9 +1179,14 @@ async fn kill_child_tree(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        // Async (non-blocking) termination so a hung taskkill cannot stall the
+        // runtime; coordinate with other termination requests via the caller's
+        // `terminating` flag (passed implicitly through this helper's single
+        // call site per branch).
+        let _ = tokio::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
-            .output();
+            .output()
+            .await;
     }
     // Give the OS a brief moment to reap the tree before the caller continues.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
