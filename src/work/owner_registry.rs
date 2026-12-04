@@ -200,6 +200,22 @@ pub fn canonical_json(registry: &OwnerRegistry) -> Result<Vec<u8>> {
     serde_json::to_vec(registry).context("serialize owner registry")
 }
 
+/// Canonical bytes for provisioning, bounded to [`MAX_REGISTRY_BYTES`].
+///
+/// A proposed document whose canonical serialization exceeds the bound is
+/// rejected *before* any temp file is created or any publication effect occurs,
+/// so a previously trusted `registry.json` cannot be atomically replaced by a
+/// document that is then unreadable by [`parse_registry_bytes`] and bounded
+/// reads. This keeps "a failed publish leaves the previous trusted document
+/// untouched" and monotonic durable revocation honest.
+pub fn canonical_registry_bytes(registry: &OwnerRegistry) -> RegistryResult<Vec<u8>> {
+    let bytes = canonical_json(registry).map_err(|_| Refusal::InvalidRegistry)?;
+    if bytes.len() > MAX_REGISTRY_BYTES {
+        return Err(Refusal::InvalidRegistry);
+    }
+    Ok(bytes)
+}
+
 #[cfg(windows)]
 pub fn programdata_root() -> Result<PathBuf> {
     use std::ffi::OsString;
@@ -1520,7 +1536,7 @@ pub mod windows {
     ///
     /// REPLACEMENT GUARANTEE: the new document is written and flushed to a
     /// uniquely named temp file carrying an explicit trusted security
-    /// descriptor, then published with SetFileInformationByHandle(FileRenameInfo)
+    /// descriptor, then published with NtSetInformationFile(FileRenameInformation)
     /// using ReplaceIfExists=TRUE. On NTFS this is an atomic namespace rename:
     /// at every instant `registry.json` names either the whole old document or
     /// the whole new one, so partial bytes are never visible at that name and a
@@ -1541,7 +1557,10 @@ pub mod windows {
         reset_io_diagnostic();
         require_provisioning_authority()?;
         let expected = expected_path(path)?;
-        let bytes = canonical_json(proposed).map_err(|_| Refusal::InvalidRegistry)?;
+        // Bounded canonical output is validated BEFORE any temp file or
+        // publication effect; an oversized proposed document is refused without
+        // replacing the previously trusted registry.
+        let bytes = canonical_registry_bytes(proposed)?;
         // The single shared mutex is acquired BEFORE any read/compare/write.
         let _lock = acquire_update_lock(&expected)?;
         let directory_pins = verify_location_structure(&expected, true)?;
@@ -2039,6 +2058,24 @@ mod tests {
         );
         let valid = canonical_json(&registry(1, vec![binding(SID_SYSTEM, "a", false, 1)])).unwrap();
         assert!(parse_registry_bytes(&valid).is_ok());
+    }
+
+    #[test]
+    fn oversized_proposed_registry_is_rejected_before_publication() {
+        // A structurally valid registry whose canonical serialization exceeds
+        // MAX_REGISTRY_BYTES must be refused by `canonical_registry_bytes`
+        // *before* any temp file or publication effect, so provisioning cannot
+        // replace a trusted registry with an unreadable oversized document.
+        let big_owner = "o".repeat(MAX_REGISTRY_BYTES);
+        let proposed = registry(1, vec![binding(SID_SYSTEM, &big_owner, false, 1)]);
+        // Canonical serialization itself succeeds (structural validity)...
+        assert!(canonical_json(&proposed).is_ok());
+        // ...but bounded provisioning output refuses it.
+        let bounded = canonical_registry_bytes(&proposed);
+        assert_eq!(bounded, Err(Refusal::InvalidRegistry));
+        // The previously readable bounded form remains acceptable.
+        let ok = canonical_registry_bytes(&registry(1, vec![binding(SID_SYSTEM, "a", false, 1)]));
+        assert!(ok.is_ok());
     }
 
     #[cfg(not(windows))]
