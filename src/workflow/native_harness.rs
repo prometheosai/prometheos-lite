@@ -470,6 +470,49 @@ fn open_file_id(file: &std::fs::File) -> Result<OpenFileId> {
     }
 }
 
+/// Native device/inode identity read with `fstat` on an already-open descriptor.
+///
+/// `OpenFileId` normalizes both fields to `u64`, which cannot be built from a
+/// native `libc::stat` without a signed-to-unsigned conversion: Darwin's
+/// `st_dev` is a signed 32-bit value. Comparing in the native representation
+/// on both sides avoids that conversion entirely. The syscall result is
+/// checked before the output is assumed initialized; every failure propagates
+/// and therefore fails closed.
+#[cfg(unix)]
+fn native_fstat_identity_raw(fd: libc::c_int) -> Result<(libc::dev_t, libc::ino_t)> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a live descriptor for the duration of the call and
+    // `stat` has valid, sufficient storage for the output structure.
+    let rc = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("native inspection could not fstat the opened file");
+    }
+    // SAFETY: fstat returned success and initialized the output structure.
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+/// Identity of the retained opened handle, in native types.
+#[cfg(unix)]
+fn native_fstat_identity(file: &std::fs::File) -> Result<(libc::dev_t, libc::ino_t)> {
+    use std::os::fd::AsRawFd as _;
+    native_fstat_identity_raw(file.as_raw_fd())
+}
+
+/// Native typed equality of a captured `fstatat` identity and an opened-handle
+/// `fstat` identity. Kept as a small private helper so device and inode mismatch
+/// can be tested independently without weakening the production comparison.
+#[cfg(unix)]
+fn native_identity_matches(
+    expected_dev: libc::dev_t,
+    expected_ino: libc::ino_t,
+    actual_dev: libc::dev_t,
+    actual_ino: libc::ino_t,
+) -> bool {
+    expected_dev == actual_dev && expected_ino == actual_ino
+}
+
 /// Open the inspected file beneath the canonical workspace root through a
 /// platform handle-verified operation, and return the retained handle plus
 /// the size reported by that handle. Validation happens on the opened
@@ -762,11 +805,16 @@ fn open_confined_file_unix(root: &Path, raw: &str) -> Result<(std::fs::File, u64
         let metadata = file
             .metadata()
             .context("native inspection could not stat the opened file")?;
-        let expected = OpenFileId {
-            primary: expected_stat.st_dev,
-            secondary: expected_stat.st_ino,
-        };
-        if open_file_id(&file)? != expected {
+        // Compare in native types: the captured `fstatat` result and the
+        // opened handle's `fstat` result carry the same platform representations.
+        // No narrowing or signed-to-unsigned normalization is performed.
+        let (actual_dev, actual_ino) = native_fstat_identity(&file)?;
+        if !native_identity_matches(
+            expected_stat.st_dev,
+            expected_stat.st_ino,
+            actual_dev,
+            actual_ino,
+        ) {
             bail!(
                 "native inspection opened handle does not match the verified workspace file: {raw:?}"
             );
@@ -890,6 +938,8 @@ fn run_native_inspect_guarded(
 #[cfg(test)]
 mod tests {
     use super::{OpenFileId, open_file_id};
+    #[cfg(unix)]
+    use super::{native_fstat_identity, native_fstat_identity_raw, native_identity_matches};
 
     /// The handle identity that binds hashing to the verified file must
     /// be stable across handles to the same file and distinct across
@@ -914,5 +964,92 @@ mod tests {
             primary: first_id.primary,
             secondary: first_id.secondary,
         };
+    }
+
+    /// Real `fstatat(AT_SYMLINK_NOFOLLOW)` capture and real `fstat` on the
+    /// retained opened descriptor must agree in native types for one file.
+    #[cfg(unix)]
+    #[test]
+    fn native_fstatat_and_fstat_identify_the_same_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("identity.txt");
+        std::fs::write(&path, "identity").unwrap();
+        let path_c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut captured = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: NUL-terminated path; output storage is valid for libc::stat.
+        let rc = unsafe {
+            libc::fstatat(
+                libc::AT_FDCWD,
+                path_c.as_ptr(),
+                captured.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(rc, 0, "fstatat must succeed");
+        // SAFETY: fstatat succeeded and initialized the output.
+        let captured = unsafe { captured.assume_init() };
+        let file = std::fs::File::open(&path).unwrap();
+        let opened = native_fstat_identity(&file).unwrap();
+        assert!(native_identity_matches(
+            captured.st_dev,
+            captured.st_ino,
+            opened.0,
+            opened.1
+        ));
+    }
+
+    /// Distinct real files are refused, and device/inode mismatch each reject
+    /// independently, including native high-bit and signed device values.
+    #[cfg(unix)]
+    #[test]
+    fn native_identity_rejects_different_files_and_component_mismatches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let fa = std::fs::File::open(&a).unwrap();
+        let fb = std::fs::File::open(&b).unwrap();
+        let (dev, ino) = native_fstat_identity(&fa).unwrap();
+        let (other_dev, other_ino) = native_fstat_identity(&fb).unwrap();
+        assert!(native_identity_matches(dev, ino, dev, ino));
+        assert!(!native_identity_matches(dev, ino, other_dev, other_ino));
+        // Each component independently causes rejection.
+        assert!(!native_identity_matches(dev, ino, dev, other_ino));
+        // Device mismatch is tested against a real second device (/dev/null),
+        // since two ordinary files in one workspace share a device.
+        let device_file = std::fs::File::open("/dev/null").expect("second real device");
+        let (other_device, _device_ino) = native_fstat_identity(&device_file).unwrap();
+        assert_ne!(other_device, dev);
+        assert!(!native_identity_matches(dev, ino, other_device, ino));
+        // Native high-bit / signed representations remain typed and comparable.
+        assert!(native_identity_matches(
+            libc::dev_t::MAX,
+            libc::ino_t::MAX,
+            libc::dev_t::MAX,
+            libc::ino_t::MAX
+        ));
+        assert!(!native_identity_matches(
+            libc::dev_t::MAX,
+            libc::ino_t::MAX,
+            libc::dev_t::MIN,
+            libc::ino_t::MAX
+        ));
+        assert!(!native_identity_matches(
+            libc::dev_t::MIN,
+            libc::ino_t::MAX,
+            libc::dev_t::MIN,
+            libc::ino_t::MIN
+        ));
+    }
+
+    /// A failed native identity syscall cannot yield successful validation.
+    #[cfg(unix)]
+    #[test]
+    fn failed_native_fstat_fails_closed() {
+        assert!(native_fstat_identity_raw(-1).is_err());
     }
 }
