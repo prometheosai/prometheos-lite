@@ -283,6 +283,7 @@ pub enum Refusal {
     NonMonotonicUpdate,
     ConcurrentUpdate,
     ImpersonationDetected,
+    RestorationFailed,
 }
 
 impl Refusal {
@@ -303,7 +304,12 @@ impl Refusal {
             Self::IoFailure => "registry I/O failure",
             Self::NonMonotonicUpdate => "non-monotonic or revocation-reversing update",
             Self::ConcurrentUpdate => "concurrent provisioning conflict",
-            Self::ImpersonationDetected => "thread impersonation is not a provisioning identity",
+            Self::ImpersonationDetected => {
+                "thread impersonation present or not provably absent; not a provisioning identity"
+            }
+            Self::RestorationFailed => {
+                "post-publication verification failed and the previous registry state could not be restored"
+            }
         }
     }
 }
@@ -328,8 +334,8 @@ pub mod windows {
     };
     use winapi::shared::winerror::{
         ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-        ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
-        WAIT_TIMEOUT,
+        ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION,
+        ERROR_SUCCESS, WAIT_TIMEOUT,
     };
     use winapi::um::accctrl::{SE_FILE_OBJECT, SE_KERNEL_OBJECT};
     use winapi::um::aclapi::GetSecurityInfo;
@@ -362,8 +368,8 @@ pub mod windows {
         ACL_SIZE_INFORMATION, AclSizeInformation, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
         DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GENERIC_ALL, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, INHERIT_ONLY_ACE, INHERITED_ACE, MAXIMUM_ALLOWED,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GENERIC_ALL,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INHERIT_ONLY_ACE, INHERITED_ACE, MAXIMUM_ALLOWED,
         NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PACL, PSID,
         READ_CONTROL, SID, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
         TOKEN_USER, TokenElevation, TokenUser, WRITE_DAC, WRITE_OWNER,
@@ -385,6 +391,10 @@ pub mod windows {
         pub publication_attempted: bool,
         pub publication_completed: bool,
         pub verification_completed: bool,
+        /// Post-publication verification failed and restoration began.
+        pub rollback_attempted: bool,
+        /// The previous state was restored and the restoration verified.
+        pub rollback_completed: bool,
     }
 
     // Thread-local so concurrent attempts cannot mix diagnostic fields.
@@ -420,6 +430,12 @@ pub mod windows {
     const TRUSTED_FILE_SDDL: &str = "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)";
     const TRUSTED_DIR_SDDL: &str = "O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
     const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+    /// The only ACE header flags with a defined meaning in a DACL.
+    const DACL_INHERITANCE_FLAGS: u8 = OBJECT_INHERIT_ACE
+        | CONTAINER_INHERIT_ACE
+        | NO_PROPAGATE_INHERIT_ACE
+        | INHERIT_ONLY_ACE
+        | INHERITED_ACE;
 
     #[repr(C)]
     struct IoStatusBlock {
@@ -570,9 +586,22 @@ pub mod windows {
         if unsafe { GetLengthSid(sid) } < 12 {
             return Err(Refusal::InvalidRegistry);
         }
+        // Exact, byte-for-byte canonical form (finding D): leading zeros,
+        // lower-case prefixes or any other alias the OS would normalize are
+        // refused, because resolution compares SID strings exactly.
         let canonical = sid_to_string(sid as *mut SID)?;
-        if !canonical.eq_ignore_ascii_case(text) {
+        if canonical != text {
             return Err(Refusal::InvalidRegistry);
+        }
+        Ok(())
+    }
+
+    /// Finding D: every binding SID in a document to be provisioned must be a
+    /// structurally valid Windows SID in its exact canonical string form, so a
+    /// published binding can always be matched by `lookup_owner`.
+    pub fn validate_registry_sids(registry: &OwnerRegistry) -> RegistryResult<()> {
+        for binding in &registry.bindings {
+            validate_sid(&binding.sid).map_err(|_| Refusal::InvalidRegistry)?;
         }
         Ok(())
     }
@@ -702,13 +731,25 @@ pub mod windows {
             {
                 return Err(Refusal::InvalidSecurityMetadata);
             }
+            // Finding A: ACE flags are part of the trust decision. Only the
+            // DACL inheritance flags are meaningful here; audit-only or
+            // undefined flag bits on an object we install fail closed.
+            if matches!(mode, AclMode::Strict) && header.AceFlags & !DACL_INHERITANCE_FLAGS != 0 {
+                return Err(Refusal::InvalidSecurityMetadata);
+            }
+            // An INHERIT_ONLY ACE grants nothing on this object itself.
+            let applies_to_object = header.AceFlags & INHERIT_ONLY_ACE == 0;
             let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
             let sid = sid_to_string((&allowed.SidStart as *const DWORD) as *mut SID)?;
             if trusted_sid(&sid) {
-                if has_full_control(allowed.Mask) {
+                // Trusted full control must be effective on the object itself:
+                // an inherit-only trusted ACE can never satisfy the requirement.
+                if applies_to_object && has_full_control(allowed.Mask) {
                     trusted_full = true;
                 }
             } else if matches!(mode, AclMode::Strict) && ace_is_dangerous(allowed.Mask) {
+                // Refused whether effective now or only inheritable: an
+                // inherit-only untrusted write grant would reach new children.
                 return Err(Refusal::InvalidSecurityMetadata);
             }
         }
@@ -1094,6 +1135,12 @@ pub mod windows {
     }
 
     fn load_via_handle(path: &Path) -> RegistryResult<OwnerRegistry> {
+        load_raw_via_handle(path).map(|(_, registry)| registry)
+    }
+
+    /// Verified load that also returns the exact stored bytes, so a failed
+    /// replacement can restore the previous trusted document byte-for-byte.
+    fn load_raw_via_handle(path: &Path) -> RegistryResult<(Vec<u8>, OwnerRegistry)> {
         let handle = open_verified(
             path,
             path,
@@ -1104,7 +1151,9 @@ pub mod windows {
             ObjectKind::File,
         )?;
         let _guard = HandleGuard(handle);
-        parse_registry_bytes(&read_all(handle)?)
+        let bytes = read_all(handle)?;
+        let registry = parse_registry_bytes(&bytes)?;
+        Ok((bytes, registry))
     }
 
     fn trusted_sd(is_dir: bool) -> RegistryResult<DescriptorGuard> {
@@ -1389,11 +1438,6 @@ pub mod windows {
         Ok(())
     }
 
-    fn write_temp(parent: &Path, bytes: &[u8]) -> RegistryResult<TempFile> {
-        let descriptor = trusted_sd(false)?;
-        write_temp_inner(parent, bytes, descriptor.0, true)
-    }
-
     /// Same write/flush/identity path with a caller-supplied descriptor. The
     /// production caller supplies the trusted SDDL; nonprivileged fixtures use
     /// a default descriptor because a standard user cannot assign BA ownership.
@@ -1542,6 +1586,16 @@ pub mod windows {
     /// the whole new one, so partial bytes are never visible at that name and a
     /// failed publish leaves the previous trusted document untouched.
     ///
+    /// ROLLBACK: if the rename succeeds but post-publication verification
+    /// (identity, trusted security, final path, canonical readback) fails, the
+    /// previous state is restored under the same lock and pins: the exact
+    /// previous bytes are republished through a new trusted temp and verified
+    /// byte-for-byte, or a failed first install is removed and the destination
+    /// proven absent. The original refusal is returned after a verified
+    /// restoration; `RestorationFailed` is returned when restoration cannot be
+    /// proven. Restoration is a second rename, so it is subject to the same
+    /// durability limits below.
+    ///
     /// DURABILITY: file data is flushed before the rename and the rename is
     /// journaled, but the parent directory is not explicitly flushed. This is
     /// therefore NOT a fully transactional or crash-atomic multi-file update.
@@ -1561,12 +1615,17 @@ pub mod windows {
         // publication effect; an oversized proposed document is refused without
         // replacing the previously trusted registry.
         let bytes = canonical_registry_bytes(proposed)?;
+        // Finding D: every binding SID must be a structurally valid Windows SID
+        // in exact canonical form, or the binding could never be resolved.
+        validate_registry_sids(proposed)?;
         // The single shared mutex is acquired BEFORE any read/compare/write.
         let _lock = acquire_update_lock(&expected)?;
         let directory_pins = verify_location_structure(&expected, true)?;
-        let previous = match load_via_handle(&expected) {
-            Ok(registry) => Some(registry),
-            Err(Refusal::RegistryAbsent) => None,
+        // The exact previous bytes are retained so a failed post-publication
+        // verification can restore the previous trusted document byte-for-byte.
+        let (previous_bytes, previous) = match load_raw_via_handle(&expected) {
+            Ok((raw, registry)) => (Some(raw), Some(registry)),
+            Err(Refusal::RegistryAbsent) => (None, None),
             // Access denied, invalid metadata, sharing violation, corrupt
             // registry, unsafe path and I/O failures all fail closed.
             Err(other) => return Err(other),
@@ -1580,44 +1639,253 @@ pub mod windows {
         // published and verified.
         let parent_pin = directory_pins.last().ok_or(Refusal::UntrustedLocation)?;
         let parent_final = final_path_string(parent_pin.0)?;
-        let temp = write_temp(parent, &bytes)?;
-        // Prove the source object belongs to the pinned parent before any
-        // publication effect. The native rename then resolves the leaf relative
-        // to that same source object's kernel parent.
-        let temp_final = final_path_string(temp.handle)?;
-        let prefix = format!("{}\\", parent_final.trim_end_matches('\\'));
-        if !temp_final.starts_with(&prefix) {
-            let _ = cleanup_temp(temp.handle);
-            drop(temp);
-            return Err(Refusal::UntrustedLocation);
+        let descriptor = trusted_sd(false)?;
+        let publication = Publication {
+            parent,
+            parent_final: &parent_final,
+            expected: &expected,
+            descriptor: descriptor.0,
+            validate_security: true,
+        };
+        let (temp, temp_identity) = publication.stage(&bytes)?;
+        publication.finalize(temp, previous_bytes.as_deref(), |handle| {
+            verify_published(handle, temp_identity, &expected, &bytes, true)
+        })
+    }
+
+    /// Everything a publication and its restoration are bound to: the pinned
+    /// parent (and its kernel-resolved path), the exact destination, and the
+    /// descriptor every temp object is created with.
+    struct Publication<'a> {
+        parent: &'a Path,
+        parent_final: &'a str,
+        expected: &'a Path,
+        descriptor: *mut c_void,
+        validate_security: bool,
+    }
+
+    impl Publication<'_> {
+        /// Write, flush and identify an operation-owned temp object, proving it
+        /// lives in the pinned parent BEFORE any publication effect. Every
+        /// refusal after creation disposes of the temp through its own handle.
+        fn stage(&self, bytes: &[u8]) -> RegistryResult<(TempFile, (u32, u32, u32))> {
+            let temp =
+                write_temp_inner(self.parent, bytes, self.descriptor, self.validate_security)?;
+            let owned = final_path_string(temp.handle).and_then(|temp_final| {
+                let prefix = format!("{}\\", self.parent_final.trim_end_matches('\\'));
+                if temp_final.starts_with(&prefix) {
+                    file_identity(temp.handle)
+                } else {
+                    Err(Refusal::UntrustedLocation)
+                }
+            });
+            match owned {
+                Ok(identity) => Ok((temp, identity)),
+                Err(refusal) => {
+                    let _ = cleanup_temp(temp.handle);
+                    drop(temp);
+                    Err(refusal)
+                }
+            }
         }
-        let temp_identity = file_identity(temp.handle)?;
-        if let Err(refusal) = publish_via_handle(temp.handle) {
-            // Handle-bound disposition of the proven owned temp object; no
-            // pathname deletion and no loss of the original refusal evidence.
-            let _ = cleanup_temp(temp.handle);
-            drop(temp);
-            return Err(refusal);
+
+        /// Publish a staged temp and verify it through the same handle. A
+        /// failed rename leaves the previous document in place (the temp is
+        /// disposed of). A failed post-publication verification restores the
+        /// previous state: the exact previous bytes are republished, or a
+        /// first install is removed. The original refusal is returned when the
+        /// restoration is itself verified; otherwise `RestorationFailed`.
+        fn finalize<V>(
+            &self,
+            temp: TempFile,
+            previous_bytes: Option<&[u8]>,
+            verify: V,
+        ) -> RegistryResult<()>
+        where
+            V: FnOnce(HANDLE) -> RegistryResult<()>,
+        {
+            if let Err(refusal) = publish_via_handle(temp.handle) {
+                // Handle-bound disposition of the proven owned temp object; no
+                // pathname deletion and no loss of the original refusal evidence.
+                let _ = cleanup_temp(temp.handle);
+                drop(temp);
+                return Err(refusal);
+            }
+            update_io_diagnostic(|diag| diag.operation = 3);
+            match verify(temp.handle) {
+                Ok(()) => {
+                    update_io_diagnostic(|diag| diag.verification_completed = true);
+                    drop(temp);
+                    Ok(())
+                }
+                Err(refusal) => {
+                    update_io_diagnostic(|diag| diag.rollback_attempted = true);
+                    self.restore(temp, previous_bytes)?;
+                    update_io_diagnostic(|diag| diag.rollback_completed = true);
+                    Err(refusal)
+                }
+            }
         }
-        // All installed verification uses the SAME verified source handle.
-        // The write loop left that handle's file pointer at EOF; rewind before
-        // reading the installed bytes back through it.
-        update_io_diagnostic(|diag| diag.operation = 3);
-        if file_identity(temp.handle)? != temp_identity {
-            drop(temp);
+
+        fn restore(
+            &self,
+            published: TempFile,
+            previous_bytes: Option<&[u8]>,
+        ) -> RegistryResult<()> {
+            match previous_bytes {
+                Some(previous) => {
+                    // The failed object is held without FILE_SHARE_DELETE, so it
+                    // must be closed before the restore temp can replace it.
+                    drop(published);
+                    let (restore, identity) = self
+                        .stage(previous)
+                        .map_err(|_| Refusal::RestorationFailed)?;
+                    self.finalize_restore(restore, |handle| {
+                        verify_restored(
+                            handle,
+                            identity,
+                            self.expected,
+                            previous,
+                            self.validate_security,
+                        )
+                    })
+                }
+                None => {
+                    // First install: the published object is the only one this
+                    // operation created at the destination. Remove it through
+                    // its own handle, then prove the destination is absent.
+                    let disposed = cleanup_temp(published.handle);
+                    drop(published);
+                    disposed.map_err(|_| Refusal::RestorationFailed)?;
+                    match open_raw(
+                        self.expected,
+                        0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        None,
+                    ) {
+                        Err(Refusal::RegistryAbsent) => Ok(()),
+                        Ok(handle) => {
+                            unsafe { CloseHandle(handle) };
+                            Err(Refusal::RestorationFailed)
+                        }
+                        Err(_) => Err(Refusal::RestorationFailed),
+                    }
+                }
+            }
+        }
+
+        fn finalize_restore<V>(&self, restore: TempFile, verify: V) -> RegistryResult<()>
+        where
+            V: FnOnce(HANDLE) -> RegistryResult<()>,
+        {
+            if publish_via_handle(restore.handle).is_err() {
+                let _ = cleanup_temp(restore.handle);
+                drop(restore);
+                return Err(Refusal::RestorationFailed);
+            }
+            let verified = verify(restore.handle);
+            drop(restore);
+            verified.map_err(|_| Refusal::RestorationFailed)
+        }
+    }
+
+    /// Post-publication verification through the SAME verified source handle:
+    /// kernel identity, trusted security, exact final path, and canonical
+    /// readback. The write loop left the file pointer at EOF, so the readback
+    /// rewinds first.
+    fn verify_published(
+        handle: HANDLE,
+        identity: (u32, u32, u32),
+        expected: &Path,
+        bytes: &[u8],
+        validate_security: bool,
+    ) -> RegistryResult<()> {
+        if file_identity(handle)? != identity {
             return Err(Refusal::IoFailure);
         }
-        validate_handle_security_inner(temp.handle, AclMode::Strict, ObjectKind::File)?;
-        final_path_matches(temp.handle, &expected)?;
-        let installed = parse_registry_bytes(&read_all_from_start(temp.handle)?)
+        if validate_security {
+            validate_handle_security_inner(handle, AclMode::Strict, ObjectKind::File)?;
+        }
+        final_path_matches(handle, expected)?;
+        let installed = parse_registry_bytes(&read_all_from_start(handle)?)
             .map_err(|_| Refusal::InvalidRegistry)?;
         if canonical_json(&installed).map_err(|_| Refusal::InvalidRegistry)? != bytes {
-            drop(temp);
             return Err(Refusal::IoFailure);
         }
-        update_io_diagnostic(|diag| diag.verification_completed = true);
-        drop(temp);
         Ok(())
+    }
+
+    /// Restoration verification: the previous document must be back at the
+    /// exact destination, byte-for-byte as it was read under the lock.
+    fn verify_restored(
+        handle: HANDLE,
+        identity: (u32, u32, u32),
+        expected: &Path,
+        previous: &[u8],
+        validate_security: bool,
+    ) -> RegistryResult<()> {
+        if file_identity(handle)? != identity {
+            return Err(Refusal::IoFailure);
+        }
+        if validate_security {
+            validate_handle_security_inner(handle, AclMode::Strict, ObjectKind::File)?;
+        }
+        final_path_matches(handle, expected)?;
+        if read_all_from_start(handle)? != previous {
+            return Err(Refusal::IoFailure);
+        }
+        Ok(())
+    }
+
+    /// Test seam: stage and publish `new_bytes` into a disposable user-owned
+    /// directory through the production publication and restoration code,
+    /// with an injected post-publication verification step that runs before
+    /// the real one and receives the destination path. `previous_bytes`
+    /// must equal the destination's current content (None when absent).
+    #[cfg(test)]
+    pub fn publish_and_finalize_for_test(
+        parent: &Path,
+        new_bytes: &[u8],
+        previous_bytes: Option<&[u8]>,
+        verification: impl FnOnce(&Path) -> RegistryResult<()>,
+    ) -> RegistryResult<()> {
+        reset_io_diagnostic();
+        let parent_final = {
+            let pin = open_raw(
+                parent,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )?;
+            let _guard = HandleGuard(pin);
+            final_path_string(pin)?
+        };
+        let expected_final = format!(
+            "{}\\{}",
+            parent_final.trim_end_matches('\\'),
+            REGISTRY_FILE_NAME
+        );
+        let expected = PathBuf::from(
+            expected_final
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&expected_final),
+        );
+        let publication = Publication {
+            parent,
+            parent_final: &parent_final,
+            expected: &expected,
+            descriptor: ptr::null_mut(),
+            validate_security: false,
+        };
+        let (temp, identity) = publication.stage(new_bytes)?;
+        publication.finalize(temp, previous_bytes, |handle| {
+            verification(&expected)?;
+            verify_published(handle, identity, &expected, new_bytes, false)
+        })
     }
 
     pub fn load_registry(path: &Path) -> RegistryResult<OwnerRegistry> {
@@ -1630,20 +1898,34 @@ pub mod windows {
         lookup_owner(&registry, sid).map_err(|_| Refusal::InvalidRegistry)
     }
 
+    /// Finding C: absence of thread impersonation is proven only when
+    /// `OpenThreadToken` fails with `ERROR_NO_TOKEN`. Success means the thread
+    /// is impersonating; any other failure (for example access denied while
+    /// impersonating at identification level) leaves the identity unproven and
+    /// fails closed.
+    pub fn impersonation_check(open_succeeded: bool, last_error: DWORD) -> RegistryResult<()> {
+        if !open_succeeded && last_error == ERROR_NO_TOKEN {
+            Ok(())
+        } else {
+            Err(Refusal::ImpersonationDetected)
+        }
+    }
+
     /// One token, one identity: a process token is opened explicitly and every
     /// check (elevation, membership, SYSTEM) is bound to that same token.
     /// Thread impersonation is refused as a provisioning identity.
     pub fn require_provisioning_authority() -> RegistryResult<String> {
         let mut thread_token: HANDLE = ptr::null_mut();
-        let impersonating =
+        let opened =
             unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &mut thread_token) }
                 == TRUE;
-        if impersonating {
-            if !thread_token.is_null() {
-                unsafe { CloseHandle(thread_token) };
-            }
-            return Err(Refusal::ImpersonationDetected);
+        // Capture the error immediately, before any other call can reset it.
+        let open_error = if opened { 0 } else { unsafe { GetLastError() } };
+        if opened && !thread_token.is_null() {
+            unsafe { CloseHandle(thread_token) };
         }
+        // Finding C: stricter than before; only ERROR_NO_TOKEN proves absence.
+        impersonation_check(opened, open_error)?;
         let mut token: HANDLE = ptr::null_mut();
         // DuplicateToken below needs TOKEN_DUPLICATE on this exact handle.
         // Requesting only TOKEN_QUERY makes a genuinely elevated process fail
@@ -2841,5 +3123,276 @@ mod tests {
             os_root,
             Some(&os_root.join("attacker-controlled")),
         ));
+    }
+
+    // ---- Dispatch514 regressions: findings A, C, D and post-publish rollback ----
+
+    #[cfg(windows)]
+    const FILE_FULL: DWORD = 0x001F01FF;
+
+    #[cfg(windows)]
+    fn set_ace_flags(buf: &mut AclBuf, index: u32, flags: u8) {
+        use winapi::um::securitybaseapi::GetAce;
+        use winapi::um::winnt::ACE_HEADER;
+        let acl: PACL = buf.0.as_mut_ptr() as *mut _;
+        let mut ace: LPVOID = std::ptr::null_mut();
+        assert_eq!(unsafe { GetAce(acl, index, &mut ace) }, TRUE);
+        unsafe { (*(ace as *mut ACE_HEADER)).AceFlags = flags };
+    }
+
+    /// Finding A: an inherit-only trusted ACE grants nothing on the object
+    /// itself, so it must never satisfy the trusted full-control requirement.
+    #[cfg(windows)]
+    #[test]
+    fn file_acl_inherit_only_trusted_ace_cannot_satisfy_full_control() {
+        use winapi::um::winnt::{INHERIT_ONLY_ACE, INHERITED_ACE, OBJECT_INHERIT_ACE};
+        let mut buf = crafted_acl(&[
+            (SID_SYSTEM, FILE_FULL, true),
+            (SID_ADMINISTRATORS, FILE_FULL, true),
+        ]);
+        // Positive control: effective trusted full control is accepted.
+        assert_eq!(
+            windows::validate_acl_for_test(buf.0.as_ptr() as *mut _),
+            Ok(())
+        );
+        // An inherited (but effective) trusted ACE still applies to the object.
+        set_ace_flags(&mut buf, 0, INHERITED_ACE);
+        set_ace_flags(&mut buf, 1, INHERITED_ACE);
+        assert_eq!(
+            windows::validate_acl_for_test(buf.0.as_ptr() as *mut _),
+            Ok(())
+        );
+        // Both trusted grants inherit-only: nothing is effective on the object.
+        set_ace_flags(&mut buf, 0, INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE);
+        set_ace_flags(&mut buf, 1, INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE);
+        assert_eq!(
+            windows::validate_acl_for_test(buf.0.as_ptr() as *mut _),
+            Err(Refusal::InvalidSecurityMetadata)
+        );
+        // One effective trusted grant is enough again.
+        set_ace_flags(&mut buf, 1, 0);
+        assert_eq!(
+            windows::validate_acl_for_test(buf.0.as_ptr() as *mut _),
+            Ok(())
+        );
+    }
+
+    /// Finding A: audit-only or undefined ACE flag bits in a DACL fail closed.
+    #[cfg(windows)]
+    #[test]
+    fn file_acl_undefined_ace_flags_are_refused() {
+        for flags in [0x20u8, 0x40, 0x80] {
+            let mut buf = crafted_acl(&[(SID_ADMINISTRATORS, FILE_FULL, true)]);
+            set_ace_flags(&mut buf, 0, flags);
+            assert_eq!(
+                windows::validate_acl_for_test(buf.0.as_ptr() as *mut _),
+                Err(Refusal::InvalidSecurityMetadata),
+                "ACE flags {flags:#x} must be refused"
+            );
+        }
+    }
+
+    /// Finding A: an inherit-only untrusted write grant is still refused,
+    /// because it would reach every child created beneath the object.
+    #[cfg(windows)]
+    #[test]
+    fn file_acl_inherit_only_untrusted_write_is_refused() {
+        use winapi::um::winnt::{INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE};
+        let mut buf = crafted_acl(&[
+            (SID_ADMINISTRATORS, FILE_FULL, true),
+            (SID_USERS, FILE_FULL, true),
+        ]);
+        set_ace_flags(&mut buf, 1, INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE);
+        assert_eq!(
+            windows::validate_acl_for_test(buf.0.as_ptr() as *mut _),
+            Err(Refusal::InvalidSecurityMetadata)
+        );
+    }
+
+    /// Finding C: only ERROR_NO_TOKEN proves the thread is not impersonating.
+    #[cfg(windows)]
+    #[test]
+    fn impersonation_is_disproven_only_by_error_no_token() {
+        use winapi::shared::winerror::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_IMPERSONATION_LEVEL, ERROR_NO_TOKEN,
+        };
+        assert_eq!(windows::impersonation_check(false, ERROR_NO_TOKEN), Ok(()));
+        for (opened, error) in [
+            (true, 0),
+            (true, ERROR_NO_TOKEN),
+            (false, 0),
+            (false, ERROR_ACCESS_DENIED),
+            (false, ERROR_BAD_IMPERSONATION_LEVEL),
+        ] {
+            assert_eq!(
+                windows::impersonation_check(opened, error),
+                Err(Refusal::ImpersonationDetected),
+                "opened={opened} error={error} must fail closed"
+            );
+        }
+    }
+
+    /// Finding C: the live process thread is not impersonating, so the real
+    /// check passes the impersonation gate and then fails on elevation (on a
+    /// non-elevated host) rather than reporting impersonation.
+    #[cfg(windows)]
+    #[test]
+    fn live_thread_is_not_reported_as_impersonating() {
+        assert_ne!(
+            windows::require_provisioning_authority().err(),
+            Some(Refusal::ImpersonationDetected)
+        );
+    }
+
+    /// Finding D: registry SIDs must be valid Windows SIDs in exact canonical
+    /// form, because `lookup_owner` compares SID strings exactly.
+    #[cfg(windows)]
+    #[test]
+    fn provisioned_sids_must_be_exact_canonical_windows_sids() {
+        for good in [SID_SYSTEM, SID_ADMINISTRATORS, "S-1-5-21-1-2-3-1001"] {
+            let reg = registry(1, vec![binding(good, "owner-a", false, 1)]);
+            assert_eq!(windows::validate_registry_sids(&reg), Ok(()), "{good}");
+        }
+        for bad in [
+            "S-1-5-018",
+            "S-1-5-32-0544",
+            "s-1-5-18",
+            "S-01-5-18",
+            "S-1-5-21-1-2-3-4294967296",
+            "S-1-5",
+            "S-1-5-18-",
+            "S-1-5-18 ",
+        ] {
+            let reg = registry(
+                1,
+                vec![
+                    binding(SID_SYSTEM, "owner-a", false, 1),
+                    binding(bad, "owner-b", false, 1),
+                ],
+            );
+            assert_eq!(
+                windows::validate_registry_sids(&reg),
+                Err(Refusal::InvalidRegistry),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn temp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn document(generation: u64) -> Vec<u8> {
+        canonical_registry_bytes(&registry(
+            generation,
+            vec![binding(SID_ADMINISTRATORS, "owner-a", false, generation)],
+        ))
+        .unwrap()
+    }
+
+    /// Rollback: a failed post-publication verification restores the exact
+    /// previous bytes, reports the original refusal and leaves no temp.
+    #[cfg(windows)]
+    #[test]
+    fn failed_verification_restores_previous_document_byte_exact() {
+        let dir = TempDirGuard::unique("prometheos-registry-rollback");
+        let destination = dir.path().join(REGISTRY_FILE_NAME);
+        let previous = document(1);
+        assert_eq!(
+            windows::publish_and_finalize_for_test(dir.path(), &previous, None, |_| Ok(())),
+            Ok(())
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), previous);
+        let diag = windows::last_native_io_diagnostic();
+        assert!(diag.verification_completed && !diag.rollback_attempted);
+
+        let proposed = document(2);
+        assert_eq!(
+            windows::publish_and_finalize_for_test(
+                dir.path(),
+                &proposed,
+                Some(&previous),
+                |_| Err(Refusal::IoFailure)
+            ),
+            Err(Refusal::IoFailure),
+            "the original verification refusal is preserved"
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), previous);
+        let diag = windows::last_native_io_diagnostic();
+        assert!(diag.publication_completed && !diag.verification_completed);
+        assert!(diag.rollback_attempted && diag.rollback_completed);
+        assert!(
+            temp_leftovers(dir.path()).is_empty(),
+            "{:?}",
+            temp_leftovers(dir.path())
+        );
+
+        // A later, verified replacement still succeeds on the restored state.
+        assert_eq!(
+            windows::publish_and_finalize_for_test(dir.path(), &proposed, Some(&previous), |_| Ok(
+                ()
+            )),
+            Ok(())
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), proposed);
+        assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    /// Rollback: a failed first install removes the published document, so
+    /// the registry is absent again rather than holding unverified bytes.
+    #[cfg(windows)]
+    #[test]
+    fn failed_verification_of_first_install_leaves_registry_absent() {
+        let dir = TempDirGuard::unique("prometheos-registry-rollback-first");
+        let destination = dir.path().join(REGISTRY_FILE_NAME);
+        assert_eq!(
+            windows::publish_and_finalize_for_test(dir.path(), &document(1), None, |_| Err(
+                Refusal::InvalidSecurityMetadata
+            )),
+            Err(Refusal::InvalidSecurityMetadata)
+        );
+        assert!(!destination.exists(), "first install must be removed");
+        let diag = windows::last_native_io_diagnostic();
+        assert!(diag.rollback_attempted && diag.rollback_completed);
+        assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    /// Rollback: when the previous state cannot be proven restored, the
+    /// refusal is RestorationFailed, never success and never the bare original.
+    #[cfg(windows)]
+    #[test]
+    fn unverifiable_restoration_reports_restoration_failed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::um::winnt::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = TempDirGuard::unique("prometheos-registry-rollback-held");
+        let destination = dir.path().join(REGISTRY_FILE_NAME);
+        let mut holder: Option<std::fs::File> = None;
+        // A competing reader opens the published first install before the
+        // verification fails. The rollback marks it for deletion, but the
+        // destination cannot be proven absent while that handle is open.
+        let outcome =
+            windows::publish_and_finalize_for_test(dir.path(), &document(1), None, |path| {
+                holder = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                        .open(path)
+                        .expect("open published document"),
+                );
+                Err(Refusal::IoFailure)
+            });
+        assert_eq!(outcome, Err(Refusal::RestorationFailed));
+        let diag = windows::last_native_io_diagnostic();
+        assert!(diag.rollback_attempted && !diag.rollback_completed);
+        drop(holder);
+        // Once the competing handle closes, the delete-pending object is gone.
+        assert!(!destination.exists());
+        assert!(temp_leftovers(dir.path()).is_empty());
     }
 }
