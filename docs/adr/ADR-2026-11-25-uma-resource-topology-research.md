@@ -3,7 +3,8 @@
 - Status: PROPOSED (non-normative research)
 - Date: 2026-11-25
 - Tracking issue: https://github.com/prometheosai/prometheos-lite/issues/360
-- Observed baseline: `b9553f3f21bb79cc7e73b0b5c54390e8d649398d`
+- Historical observed baseline: `b9553f3f21bb79cc7e73b0b5c54390e8d649398d`
+- Reconciliation baseline: `a2bf5e44907c7947d07483ed99842cdd9bf01848`
 
 ## Context and shared findings
 
@@ -58,6 +59,89 @@ Proposed flow: discover topology and backend versions → estimate per-pool dema
 For each pool, check active allocations + reservations + new request + reserve against usable capacity. Avoid double-counting shared physical storage. Estimate model bytes as parameter count × bits / 8 plus metadata and actual allocation overhead; KV for standard full attention is approximately 2 × layers × KV heads × head dimension × cached tokens × element bytes per sequence; handle different attention architectures explicitly. Include scratch, fragmentation, concurrent sessions, OS/display use and headroom. For MoE distinguish total resident weights and active experts; measure offload and transfer cost.
 
 Compare CPU-only, single-GPU, layer split across unequal GPUs, separate workers, and UMA Metal/MLX where supported. No silent context/precision/quality decrease, cloud fallback, or device migration. The runtime must reject or offer a policy-authorized alternative. Do not treat the proposed resource fabric as a new project.
+
+## Resource accounting and atomic admission (proposed, NOT_RUN)
+
+This section refines the per-pool sentence above. It is a documentary model only; no code, GPU, model or hardware experiment was executed.
+
+### Terms
+
+| Term | Meaning |
+|---|---|
+| Usable capacity `U_b` | Versioned capacity of physical backing `b`, after platform/OS/display reserve. Not total marketed memory. |
+| Active allocation `A_b` | Bytes of converted allocations backed by `b`. Counted once per backing. |
+| Unconverted reservation `R_b` | Bytes held by a reservation that has not converted to an allocation. |
+| New request `N_b` | Bytes requested by this admission. |
+| Required reserve `H_b` | Policy headroom that is never available to requests. |
+| Shared backing `S` | One physical allocation mapped into several pool views (e.g. shared immutable weights). One backing debit, many views. |
+| Pool working set `W_p` | Address-space / working-set limit of pool `p`, if the backend exposes a distinct limit. |
+
+### Backing constraint (capacity, counted once)
+
+For every backing `b`:
+
+```text
+A_b + R_b + N_b + H_b <= U_b
+```
+
+`A_b` counts each allocation once by backing id, even when the same bytes are visible in several pools. Pool views never add a second backing debit.
+
+### Pool constraint (working set)
+
+For every pool `p`:
+
+```text
+V_p + Q_p + M_p + G_p <= W_p
+```
+
+`V_p` is the sum of pool views (shared allocations included once per pool view), `Q_p` unconverted reservations scoped to `p`, `M_p` the new request's pool bytes, `G_p` the pool guard. This constraint is checked only when `W_p` is genuinely distinct from `U_b`; it must not be used to double-count shared physical capacity.
+
+### Conversion invariant (no double counting)
+
+Each reservation `r` is counted in exactly one of `R` or `A`:
+
+```text
+convert(r):  R -= r.bytes ; A += r.bytes ; r.state = CONVERTED
+```
+
+A conversion that increments `A` without decrementing `R` causes false refusal; one that clears `R` without incrementing `A` causes false admission. The invariant `A + R` is unchanged by conversion.
+
+### Atomic multi-pool admission
+
+1. Snapshot inventory generation `g`.
+2. Build the request over all required pools `P` and backings `B`.
+3. Add `N` to tentative totals.
+4. Check every backing and every required pool constraint with checked arithmetic.
+5. If any constraint fails, admit nothing: no ledger mutation.
+6. Otherwise write all reservation rows in one transaction with generation `g` and expiry. Either every required pool commits or none does.
+7. Conversion re-checks generation and moves `R` to `A` atomically.
+8. Any post-write validation failure rolls back the complete transaction.
+
+### Lifecycle and refusal rules
+
+- States: `RESERVED -> CONVERTED | RELEASED | EXPIRED | CANCELLED`.
+- Stale generation: a reservation observed at generation `g` cannot convert or release against generation `g' != g`; reconcile instead.
+- Expiry is conservative: an expired reservation stays counted until an explicit reconcile transaction marks it `EXPIRED`; capacity is not reused by id alone.
+- Cancellation before conversion releases `R`; cancellation after conversion does not free `A` until the effect is retired.
+- Release is exactly once by reservation/allocation id plus generation.
+- Overflow: checked add/sub; any overflow refuses admission, never wraps.
+- Duplicate backing: inventory entries with distinct pool ids but one backing id are collapsed for capacity; their capacities are not added.
+- Reconciliation: on observed-vs-ledger mismatch, emit a receipt and block new admission until resolved; never silently inflate or deflate.
+
+### Worked synthetic examples (PROPOSED, NOT_RUN)
+
+All numbers are bytes. None is benchmark or hardware evidence.
+
+1. Single pool, admit: `U=1000, H=100, A=300, R=100, N=400` -> `900 <= 1000` ADMIT. After reservation `R=500`; after conversion `A=700, R=100`.
+2. Single pool, refuse: `U=1000, H=100, A=400, R=200, N=400` -> `1100 > 1000` REFUSE; ledger unchanged.
+3. Conversion: before `A=300, R=200`; after convert 200 -> `A=500, R=0`. Negative controls: `A=700, R=200` (double count) must be unreachable; `A=300, R=0` (lost reservation) must be unreachable.
+4. Shared backing: unique backing use `200 shared + 200 private + 300 private = 700`; with `H=100, N=200` -> `1000 <= 1000` ADMIT. Summing pool views (`400 + 500 + 200 + 100 = 1200`) would falsely refuse; that is the negative control. Separate pool check: `W=800, V=500, M=200, G=50` -> `750 <= 800` ADMIT.
+5. Atomic rollback: pool 1 `U=500, H=50, A=300, N=200` -> `550 > 500` REFUSE; pool 2 would admit. The complete request must fail and pool 2 must show no leaked reservation.
+6. Stale generation: observed `g=7`, current `g=8` -> REFUSE with stale receipt; no mutation.
+7. Expiry: reservation expired at `t+60`, checked at `t+61` before reconcile -> still counted, REFUSE; after reconcile marks it EXPIRED -> capacity available. Reaping by id without generation is the negative control.
+8. Overflow: `A=u64::MAX-10, N=100` -> checked add fails -> REFUSE, no wrap.
+9. Duplicate backing inventory: one device listed as pool X `U=800` and pool Y `U=800`, same backing -> capacity is 800, not 1600. A 1000-byte request must be refused.
+10. Reconciliation mismatch: observed free `100` vs ledger free `300` -> discrepancy receipt and admission block. Observed free `500` vs ledger `300` -> do not silently inflate.
 
 ## Falsification and acceptance criteria
 
