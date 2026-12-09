@@ -10,8 +10,8 @@ Extend governed harness, preserve principal repair/qualification holds; no secon
 
 ### LITE-JC-01 — Canonical runtime ownership and execution fencing
 - [ ] LITE-JC-I01 Canonical session registry — candidate PR: `research/lite-jc-i01`; acceptance: exactly one owner under concurrent restore; others receive typed refusal.
-- [ ] LITE-JC-I02 Turn execution leases — candidate PR: `research/lite-jc-i02`; acceptance: atomic lease with generation/expiry; retained through drain.
-- [ ] LITE-JC-I03 Output publication pins — candidate PR: `research/lite-jc-i03`; acceptance: publication pinned to owner+lease generation; stale output rejected.
+- [ ] LITE-JC-I02 Turn execution leases — candidate PR: `research/lite-jc-i02`; acceptance: atomic lease with generation/expiry; reservation retained until verified drain or retirement.
+- [ ] LITE-JC-I03 Output publication pins — candidate PR: `research/lite-jc-i03`; acceptance: one durable logical publication per stable event id; idempotent projection/replay; no transport exactly-once.
 
 ### LITE-JC-02 — Shared runtime and security-scoped service pools
 - [ ] LITE-JC-I04 Shared execution services — candidate PR: `research/lite-jc-i04`; acceptance: pool only equal tenant/credential/permission scope; standalone path preserved.
@@ -20,7 +20,7 @@ Extend governed harness, preserve principal repair/qualification holds; no secon
 
 ### LITE-JC-03 — Recoverable session hibernation
 - [ ] LITE-JC-I07 Idle cache eviction — candidate PR: `research/lite-jc-i07`; acceptance: evict reconstructible only; never in-flight or dirty journal state.
-- [ ] LITE-JC-I08 Journal recovery — candidate PR: `research/lite-jc-i08`; acceptance: idempotent replay; torn write fails closed.
+- [ ] LITE-JC-I08 Journal recovery — candidate PR: `research/lite-jc-i08`; acceptance: recover verified committed state, not last acknowledgement; no blind uncertain replay.
 
 ### LITE-JC-04 — Context budgets and provider-cache preservation
 - [ ] LITE-JC-I09 Context budget management — candidate PR: `research/lite-jc-i09`; acceptance: reconcile existing budgeter/context_budget; no rebuild.
