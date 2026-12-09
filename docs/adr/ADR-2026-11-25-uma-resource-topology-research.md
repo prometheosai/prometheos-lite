@@ -108,14 +108,15 @@ A conversion that increments `A` without decrementing `R` causes false refusal; 
 
 ### Atomic multi-pool admission
 
-1. Snapshot inventory generation `g`.
+1. Begin one transaction and read the current inventory generation `g` inside it. A snapshot taken before the transaction is insufficient.
 2. Build the request over all required pools `P` and backings `B`.
 3. Add `N` to tentative totals.
 4. Check every backing and every required pool constraint with checked arithmetic.
-5. If any constraint fails, admit nothing: no ledger mutation.
-6. Otherwise write all reservation rows in one transaction with generation `g` and expiry. Either every required pool commits or none does.
-7. Conversion re-checks generation and moves `R` to `A` atomically.
-8. Any post-write validation failure rolls back the complete transaction.
+5. Compare the inventory generation to `g` again before commit; if it changed, refuse and roll back.
+6. If any constraint or generation comparison fails, admit nothing: no ledger mutation.
+7. Otherwise write all reservation rows in the same transaction with generation `g` and expiry. Either every required pool commits or none does.
+8. Conversion re-reads generation inside its own transaction, compares atomically, and moves `R` to `A`.
+9. Any post-write validation failure rolls back the complete transaction.
 
 ### Lifecycle and refusal rules
 
@@ -123,10 +124,17 @@ A conversion that increments `A` without decrementing `R` causes false refusal; 
 - Stale generation: a reservation observed at generation `g` cannot convert or release against generation `g' != g`; reconcile instead.
 - Expiry is conservative: an expired reservation stays counted until an explicit reconcile transaction marks it `EXPIRED`; capacity is not reused by id alone.
 - Cancellation before conversion releases `R`; cancellation after conversion does not free `A` until the effect is retired.
+- Converted allocation capacity is released only after verified retirement. A lease expiry or a cancellation request alone never reclaims capacity: it changes intent, not verified state.
 - Release is exactly once by reservation/allocation id plus generation.
 - Overflow: checked add/sub; any overflow refuses admission, never wraps.
 - Duplicate backing: inventory entries with distinct pool ids but one backing id are collapsed for capacity; their capacities are not added.
 - Reconciliation: on observed-vs-ledger mismatch, emit a receipt and block new admission until resolved; never silently inflate or deflate.
+
+### Atomicity negative controls (PROPOSED, NOT_RUN)
+
+- Concurrent inventory change: generation advances between the in-transaction read and commit -> the transaction refuses and writes no rows.
+- Two competing reservation requests: both observe enough capacity, but their sum does not fit -> exactly one commits; the other receives a typed refusal. They must never both commit.
+- Partial multi-pool commit: one required pool fails -> no reservation row survives in any pool.
 
 ### Worked synthetic examples (PROPOSED, NOT_RUN)
 
@@ -134,14 +142,15 @@ All numbers are bytes. None is benchmark or hardware evidence.
 
 1. Single pool, admit: `U=1000, H=100, A=300, R=100, N=400` -> `900 <= 1000` ADMIT. After reservation `R=500`; after conversion `A=700, R=100`.
 2. Single pool, refuse: `U=1000, H=100, A=400, R=200, N=400` -> `1100 > 1000` REFUSE; ledger unchanged.
-3. Conversion: before `A=300, R=200`; after convert 200 -> `A=500, R=0`. Negative controls: `A=700, R=200` (double count) must be unreachable; `A=300, R=0` (lost reservation) must be unreachable.
+3. Conversion: before `A=300, R=200`; correct conversion -> `A=500, R=0`. Double-counting negative control: `A=500, R=200` (allocation added but reservation not retired) must be unreachable. Lost-reservation negative control: `A=300, R=0` must be unreachable.
 4. Shared backing: unique backing use `200 shared + 200 private + 300 private = 700`; with `H=100, N=200` -> `1000 <= 1000` ADMIT. Summing pool views (`400 + 500 + 200 + 100 = 1200`) would falsely refuse; that is the negative control. Separate pool check: `W=800, V=500, M=200, G=50` -> `750 <= 800` ADMIT.
 5. Atomic rollback: pool 1 `U=500, H=50, A=300, N=200` -> `550 > 500` REFUSE; pool 2 would admit. The complete request must fail and pool 2 must show no leaked reservation.
 6. Stale generation: observed `g=7`, current `g=8` -> REFUSE with stale receipt; no mutation.
-7. Expiry: reservation expired at `t+60`, checked at `t+61` before reconcile -> still counted, REFUSE; after reconcile marks it EXPIRED -> capacity available. Reaping by id without generation is the negative control.
+7. Expiry: an unconverted reservation expired at `t+60`, checked at `t+61` before reconcile -> still counted, REFUSE; after reconcile marks it EXPIRED, only `R` is retired. A converted allocation is never released by expiry; reaping by id without generation is the negative control.
 8. Overflow: `A=u64::MAX-10, N=100` -> checked add fails -> REFUSE, no wrap.
 9. Duplicate backing inventory: one device listed as pool X `U=800` and pool Y `U=800`, same backing -> capacity is 800, not 1600. A 1000-byte request must be refused.
 10. Reconciliation mismatch: observed free `100` vs ledger free `300` -> discrepancy receipt and admission block. Observed free `500` vs ledger `300` -> do not silently inflate.
+11. Competing requests: `U=1000, H=100, A=700, R=0`; two requests `N=200`. Each alone: `1000 <= 1000` admits. If both committed: `1200 > 1000`. Atomic admission must commit exactly one and refuse the other.
 
 ## Falsification and acceptance criteria
 
