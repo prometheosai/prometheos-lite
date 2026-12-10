@@ -844,6 +844,16 @@ async fn resealed_effective_profile_dropping_a_capability_refuses() {
         vec!["optional.effect".to_string()],
         "the only omission must be the optional effect"
     );
+    assert!(
+        !resolution
+            .snapshot
+            .effective_profile
+            .effective
+            .capabilities
+            .iter()
+            .any(|capability| capability == "optional.effect"),
+        "the omitted optional effect must be absent before the removal attack"
+    );
     resolution
         .snapshot
         .effective_profile
