@@ -866,6 +866,10 @@ async fn worker_a_main() -> anyhow::Result<Value> {
     anyhow::ensure!(harness_a.harness_id == NATIVE_HARNESS_ID);
     anyhow::ensure!(harness_a.harness_revision == NATIVE_REVISION);
     anyhow::ensure!(harness_a.portable_state_digest == portable_state_digest);
+    let native_continuation = harness.resume(&harness_a, &portable_state_digest).await?;
+    anyhow::ensure!(native_continuation.harness_id == NATIVE_HARNESS_ID);
+    anyhow::ensure!(native_continuation.harness_revision == NATIVE_REVISION);
+    anyhow::ensure!(native_continuation.portable_state_digest == portable_state_digest);
 
     // Pin the repository revision for worker B. A performs inspection only, so
     // the head is the base revision; the ref makes that durable.
@@ -1200,7 +1204,9 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "requiredSpecVersion": SUPPORTED_CAPABILITY_SCHEMA_VERSION,
         "degradationPermitted": false,
         "forbidSubstitution": true,
-        "requiredCapabilities": ["process-exec"],
+        // Pending work requirements come from the durable handoff, not a
+        // test-local literal: the negotiation is over what B must actually do.
+        "requiredCapabilities": handoff.portable_state.compatibility.required_capabilities.clone(),
     }))?;
     let authority_profile: AuthorityProfile =
         serde_json::from_str(r#"{"executionClass":"deterministic","mutation":"explicit"}"#)?;
@@ -1612,10 +1618,10 @@ fn run_worker_a(sandbox: &Sandbox) -> Value {
             ),
         ],
     );
-    assert!(
-        output.status.success(),
-        "worker A failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+    assert_eq!(
         output.status.code(),
+        Some(0),
+        "worker A failed\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1631,6 +1637,9 @@ fn run_worker_b_to(
     extra_env: &[(&str, String)],
     result_path: &Path,
 ) -> (i32, Value) {
+    // Fresh result file: a crashed invocation must never be read through a
+    // stale document from an earlier invocation.
+    let _ = std::fs::remove_file(result_path);
     let mut envs: Vec<(&str, String)> = vec![
         (ENV_ROLE, ROLE_B.to_string()),
         (ENV_SANDBOX, sandbox.root().to_string_lossy().into_owned()),
