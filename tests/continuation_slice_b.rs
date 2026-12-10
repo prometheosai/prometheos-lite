@@ -1334,7 +1334,7 @@ fn slice_b_hang_child() {
 
 #[test]
 #[should_panic(expected = "exceeded")]
-fn adversarial_06b_child_timeout_kills_and_reaps() {
+fn child_timeout_kills_and_reaps() {
     run_child_with_timeout(
         "slice_b_hang_child",
         &[(ENV_CHILD_HANG, "1".to_string())],
