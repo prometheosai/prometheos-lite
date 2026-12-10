@@ -1518,9 +1518,13 @@ fn historical_live_pilot_receipt_is_consistent_but_not_policy_compliant() {
     );
 
     // --- Link 4: the preserved envelope fails repaired verification ------
+    let envelope_error = envelope
+        .verify()
+        .expect_err("the preserved historical envelope must remain parseable but unverifiable")
+        .to_string();
     assert!(
-        envelope.verify().is_err(),
-        "the preserved historical envelope (pre-repair provenance) must not verify"
+        envelope_error.contains("unsupported routed attempt schema version"),
+        "the outer and scenario-run historical digests must verify before the v1 attempt schema is rejected, got: {envelope_error}"
     );
 }
 
