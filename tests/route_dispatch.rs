@@ -398,6 +398,19 @@ async fn attempt_binds_registry_candidate_provider_model_and_workspace() {
     assert_eq!(attempt.model.as_deref(), Some("model-native-b"));
     assert_eq!(attempt.provider_identity, "provider-native-b");
     assert_eq!(attempt.manifest_digest.len(), 64);
+    assert_eq!(attempt.schema_version, "2.0.0");
+    assert_eq!(
+        attempt.decision_evidence_digest,
+        resolution.evidence.decision_evidence_digest,
+        "the attempt must bind the same decision-evidence digest as the route evidence"
+    );
+    assert!(
+        prometheos_lite::workflow::route_resolution::verify_route_evidence_binding(
+            &resolution.evidence,
+            &resolution.snapshot
+        )
+        .is_ok()
+    );
     assert!(attempt.verify().is_ok());
 }
 
@@ -526,6 +539,37 @@ async fn registry_mutation_after_resolution_refuses() {
     })
     .await
     .expect_err("registry mutation refuses");
+    assert_eq!(fixture.counter.load(Ordering::SeqCst), 0);
+    assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
+}
+
+#[tokio::test]
+async fn cross_artifact_mismatch_refuses_before_effects() {
+    let mut fixture = fixture();
+    let set_a = routed_set(vec![candidate("native-cross-a", 10)]);
+    let set_b = routed_set(vec![candidate("native-cross-b", 10)]);
+    let res_a = resolve_route(&set_a.request, &fixture.harness_registry).expect("route a resolves");
+    let res_b = resolve_route(&set_b.request, &fixture.harness_registry).expect("route b resolves");
+    // Each artifact is individually valid, but they do not belong together.
+    assert!(res_a.evidence.verify().is_ok());
+    assert!(res_a.snapshot.verify().is_ok());
+    let mixed = prometheos_lite::workflow::route_resolution::RouteResolution {
+        snapshot: res_b.snapshot,
+        evidence: res_a.evidence,
+    };
+    let err = dispatch_resolved_route(RoutedDispatchRequest {
+        resolution: &mixed,
+        original_request: &set_a.request,
+        registry: &fixture.harness_registry,
+        runner: &mut fixture.runner,
+        manifest: &manifest(),
+        local_restrictions: &restrictions(),
+        known_secrets: vec![],
+        clock: &FixedTrustedTimeSource::new("2026-12-01T12:00:01Z"),
+        step: step(),
+    })
+    .await
+    .expect_err("individually valid but mismatched artifacts must refuse");
     assert_eq!(fixture.counter.load(Ordering::SeqCst), 0);
     assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
 }

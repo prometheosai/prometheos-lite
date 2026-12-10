@@ -1393,7 +1393,10 @@ fn degrading_declaration() -> HarnessDeclarationV1 {
             revision: "v1".to_string(),
         },
         family: HarnessFamily::LocalModel,
-        declared_capabilities: vec!["test.capability".to_string()],
+        declared_capabilities: vec![
+            "test.capability".to_string(),
+            "optional.capability".to_string(),
+        ],
         claimed_capabilities: vec![
             "test.capability".to_string(),
             "optional.capability".to_string(),
@@ -1607,6 +1610,102 @@ fn tampered_status_digest_or_omissions_fail_verification() {
     let mut tampered = evidence;
     tampered.schema_version = "0.0.0".to_string();
     assert!(tampered.verify().is_err());
+}
+
+#[test]
+fn structural_violations_are_rejected_even_with_recomputed_digest() {
+    let evidence = degraded_evidence().decision_evidence;
+    let mut tampered = evidence.clone();
+    tampered.omissions.clear();
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "degraded status with empty omissions must be structurally rejected"
+    );
+    let mut tampered = evidence.clone();
+    tampered.omissions.push("test.capability".to_string());
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "a required capability listed as omitted must be structurally rejected"
+    );
+    let mut tampered = evidence.clone();
+    tampered.decision_schema_version = "0.0.0".to_string();
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "an unsupported SOMA decision schema must be structurally rejected"
+    );
+    let mut tampered = evidence.clone();
+    tampered.declarations[0].digest = "not-a-digest".to_string();
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "invalid declaration provenance must be structurally rejected"
+    );
+    let mut tampered = evidence;
+    let duplicate = tampered.omissions[0].clone();
+    tampered.omissions.push(duplicate);
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "duplicate omissions must be structurally rejected"
+    );
+}
+
+#[test]
+fn degradation_refuses_when_omission_is_not_an_exact_invocation_capability() {
+    let caps = capability_set(
+        "harness-degrade2",
+        "degrade-harness2",
+        "v1",
+        &["test.capability"],
+        Some(Locality::Local),
+        &[],
+    );
+    let declaration = HarnessDeclarationV1 {
+        schema_version: HARNESS_SCHEMA_VERSION.to_string(),
+        harness_id: "harness-degrade2".to_string(),
+        identity: Identity {
+            name: "degrade-harness2".to_string(),
+            revision: "v1".to_string(),
+        },
+        family: HarnessFamily::LocalModel,
+        declared_capabilities: vec!["test.capability".to_string()],
+        claimed_capabilities: vec!["test.capability".to_string()],
+        capabilities: caps,
+        content_digest: None,
+    }
+    .sealed();
+    let registry = registry(vec![declaration]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": true,
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = RouteResolutionRequest {
+        route_set_id: "routes-degradation2".to_string(),
+        route_set_version: "1.0.0".to_string(),
+        candidates: vec![candidate(
+            "route-degradation2",
+            Locality::Local,
+            "harness-degrade2",
+            "v1",
+            1,
+        )],
+        pinned_candidate_id: None,
+        requirements: &reqs,
+        authority_declared: &declared,
+        authority_effective: &effective,
+        profile: RouteProfile::Standard,
+        evaluated_at: "2026-10-22T12:00:00Z".to_string(),
+        workspace: None,
+    };
+    assert!(
+        resolve_route(&request, &registry).is_err(),
+        "an omission that is not an exact invocation capability must refuse degraded routing"
+    );
 }
 
 #[test]

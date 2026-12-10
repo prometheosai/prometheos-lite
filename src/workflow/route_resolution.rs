@@ -410,6 +410,72 @@ impl CompatibilityDecisionEvidenceV1 {
                 bail!("an incompatible decision must not be sealed as route evidence")
             }
         }
+        ensure!(
+            self.decision_schema_version
+                == crate::workflow::soma::capability::SUPPORTED_CAPABILITY_SCHEMA_VERSION,
+            "unsupported SOMA decision schema version {}",
+            self.decision_schema_version
+        );
+        ensure!(
+            is_semver_shaped(&self.decision_version),
+            "SOMA decision version {:?} is not semver-shaped",
+            self.decision_version
+        );
+        ensure!(
+            self.selected_spec_version.is_some(),
+            "an accepted decision must select a specification version"
+        );
+        if let Some(selected) = &self.selected_spec_version {
+            ensure!(
+                is_semver_shaped(selected),
+                "selected specification version {selected:?} is not semver-shaped"
+            );
+        }
+        for declared in &self.declared_spec_versions {
+            ensure!(
+                is_semver_shaped(declared),
+                "declared specification version {declared:?} is not semver-shaped"
+            );
+        }
+        for declaration in &self.declarations {
+            ensure!(
+                is_hex64(&declaration.digest),
+                "declaration provenance digest is not a lower hex sha256 digest"
+            );
+            ensure!(
+                !declaration.source.is_empty(),
+                "declaration provenance source must not be empty"
+            );
+            ensure!(
+                is_rfc3339_z(&declaration.declared_at),
+                "declaration provenance declaredAt is not RFC 3339 UTC-Z"
+            );
+        }
+        let mut unique_omissions = self.omissions.clone();
+        unique_omissions.sort();
+        unique_omissions.dedup();
+        ensure!(
+            unique_omissions.len() == self.omissions.len(),
+            "omissions must be unique"
+        );
+        ensure!(
+            self.omissions.iter().all(|omitted| !omitted.is_empty()),
+            "omissions must be non-empty capability identities"
+        );
+        ensure!(
+            self.diagnostics.is_empty(),
+            "an accepted decision evidence projection must not carry diagnostics"
+        );
+        ensure!(
+            self.omissions.is_empty() || self.degradation_permitted,
+            "recorded omissions require degradation permission"
+        );
+        for adapter in &self.selected_adapters {
+            ensure!(
+                !adapter.family.is_empty() && !adapter.name.is_empty() && !adapter.revision.is_empty(),
+                "selected adapter identity fields must not be empty"
+            );
+        }
         for required in &self.required_capabilities {
             ensure!(
                 self.capabilities_covered.contains(required),
@@ -529,6 +595,64 @@ impl RouteEvidenceV1 {
             _ => bail!("route evidence contentDigest does not verify"),
         }
     }
+}
+
+/// Complete cross-artifact binding between sealed route evidence and the
+/// immutable execution snapshot it must belong to. Two independently valid
+/// digests do not prove the artifacts belong together.
+pub fn verify_route_evidence_binding(
+    evidence: &RouteEvidenceV1,
+    snapshot: &EffectiveExecutionSnapshotV1,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    evidence.verify()?;
+    snapshot.verify()?;
+    ensure!(
+        snapshot.content_digest.as_deref() == Some(evidence.snapshot_digest.as_str()),
+        "route evidence snapshotDigest does not match the snapshot contentDigest"
+    );
+    ensure!(
+        evidence.decision_digest == snapshot.decision_digest,
+        "route evidence decisionDigest does not match the snapshot decisionDigest"
+    );
+    ensure!(
+        evidence.selected == snapshot.selected,
+        "route evidence selected route does not match the snapshot selected route"
+    );
+    ensure!(
+        evidence.route_set_id == snapshot.route_set_id
+            && evidence.route_set_version == snapshot.route_set_version,
+        "route evidence route set identity does not match the snapshot"
+    );
+    ensure!(
+        evidence.profile == snapshot.profile,
+        "route evidence profile does not match the snapshot"
+    );
+    ensure!(
+        evidence.evaluated_at == snapshot.evaluated_at,
+        "route evidence evaluatedAt does not match the snapshot"
+    );
+    ensure!(
+        evidence.requirements_digest == snapshot.requirements_digest,
+        "route evidence requirementsDigest does not match the snapshot"
+    );
+    ensure!(
+        evidence.declaration_digest == snapshot.declaration_digest,
+        "route evidence declarationDigest does not match the snapshot"
+    );
+    ensure!(
+        evidence.capability_set_digest == snapshot.capability_set_digest,
+        "route evidence capabilitySetDigest does not match the snapshot"
+    );
+    ensure!(
+        evidence.authority_declared_digest == snapshot.authority_declared_digest,
+        "route evidence authorityDeclaredDigest does not match the snapshot"
+    );
+    ensure!(
+        evidence.authority_effective_digest == snapshot.authority_effective_digest,
+        "route evidence authorityEffectiveDigest does not match the snapshot"
+    );
+    Ok(())
 }
 
 /// Immutable, versioned effective execution snapshot mapped to the SOMA
@@ -775,6 +899,18 @@ fn validate_decision_status(
     decision: &crate::workflow::soma::capability::CompatibilityDecision,
     requirements: &WorkRequirements,
 ) -> Result<(), String> {
+    if decision.degradation_permitted != requirements.degradation_permitted {
+        return Err(format!(
+            "SPEC 007 decision degradation permission {} disagrees with work requirements {}",
+            decision.degradation_permitted, requirements.degradation_permitted
+        ));
+    }
+    if decision.substitution_permitted != !requirements.forbid_substitution {
+        return Err(format!(
+            "SPEC 007 decision substitution permission {} disagrees with work requirements forbidSubstitution {}",
+            decision.substitution_permitted, requirements.forbid_substitution
+        ));
+    }
     match decision.status {
         DecisionStatus::Compatible => {
             if !decision.omissions.is_empty() {
@@ -817,35 +953,23 @@ fn validate_decision_status(
                     ));
                 }
             }
-            if decision.degradation_permitted != requirements.degradation_permitted {
-                return Err(format!(
-                    "SPEC 007 decision degradation permission {} disagrees with work requirements {}",
-                    decision.degradation_permitted, requirements.degradation_permitted
-                ));
-            }
-            if decision.substitution_permitted != !requirements.forbid_substitution {
-                return Err(format!(
-                    "SPEC 007 decision substitution permission {} disagrees with work requirements forbidSubstitution {}",
-                    decision.substitution_permitted, requirements.forbid_substitution
-                ));
-            }
-            let audit = decision.audit();
-            if !audit.is_empty() {
-                let detail = audit
-                    .iter()
-                    .map(|d| format!("{} {}", d.code, d.message))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(format!(
-                    "SPEC 007 negotiation degradation decision failed its audit: {detail}"
-                ));
-            }
         }
         other => {
             return Err(format!(
                 "SPEC 007 negotiation status {other:?} does not authorize a route"
             ));
         }
+    }
+    let audit = decision.audit();
+    if !audit.is_empty() {
+        let detail = audit
+            .iter()
+            .map(|d| format!("{} {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "SPEC 007 negotiation decision failed its audit: {detail}"
+        ));
     }
     Ok(())
 }
@@ -1026,11 +1150,24 @@ fn evaluate_candidate(
         .canonical_digest()
         .map_err(|error| vec![format!("capability set digest failed: {error}")])?;
 
-    // The effective profile never claims a capability SOMA omitted. Filter
-    // only by exact identity: SOMA omissions are runtime effect classes while
-    // claimed capabilities are harness invocation capabilities, so no alias or
-    // capability mapping is invented here.
+    // The effective profile never claims a capability SOMA omitted, but an
+    // omission is representable only when its identity is exact in the claimed
+    // invocation surface. SOMA omissions are runtime effect classes while
+    // claimed capabilities are harness invocation capabilities; with no
+    // declared mapping, a non-matching omission could still be reachable
+    // through another claimed invocation capability. Refuse degraded routing
+    // rather than silently retain an unsupported claim.
     let mut effective_capabilities = declaration.claimed_capabilities.clone();
+    for omitted in &decision.omissions {
+        if !effective_capabilities
+            .iter()
+            .any(|capability| capability == omitted)
+        {
+            return Err(vec![format!(
+                "omitted capability {omitted:?} is not an exact claimed invocation capability; its effect on the effective invocation surface cannot be established, refusing degraded routing"
+            )]);
+        }
+    }
     effective_capabilities.retain(|capability| !decision.omissions.contains(capability));
 
     // Required coverage is a SOMA decision fact, not a harness claim.
@@ -1363,5 +1500,6 @@ pub fn resolve_route(
     }
     .try_sealed()?;
 
+    verify_route_evidence_binding(&evidence, &snapshot)?;
     Ok(RouteResolution { snapshot, evidence })
 }

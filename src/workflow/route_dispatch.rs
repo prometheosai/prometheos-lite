@@ -330,6 +330,18 @@ pub async fn dispatch_resolved_route(
             req.original_request.route_set_id, snapshot.route_set_id
         )));
     }
+    // Cross-artifact binding: two independently valid digests do not prove
+    // that the route evidence and the snapshot belong together.
+    crate::workflow::route_resolution::verify_route_evidence_binding(
+        &req.resolution.evidence,
+        &req.resolution.snapshot,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "route evidence and execution snapshot are not mutually bound: {error}"
+        ))
+    })?;
+
     if req.original_request.route_set_version != snapshot.route_set_version {
         return Err(RoutedDispatchFailure::refused(format!(
             "route set version {:?} does not match the sealed snapshot {:?}",
@@ -551,6 +563,15 @@ pub async fn dispatch_resolved_route(
             "refreshed snapshot bindings drifted from the sealed snapshot".to_string(),
         ));
     }
+    crate::workflow::route_resolution::verify_route_evidence_binding(
+        &refreshed.evidence,
+        &refreshed.snapshot,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "refreshed route evidence and execution snapshot are not mutually bound: {error}"
+        ))
+    })?;
 
     // ---- Workspace re-verification: the route binds an exact workspace
     // manifest; the dispatch must see exactly that manifest.
