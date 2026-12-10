@@ -67,7 +67,9 @@ use crate::workflow::soma::{self, SupportedVersion};
 use crate::workflow::workspace::{AdapterKind, WorkspaceManifestV1, WorkspaceMode};
 
 pub const ROUTE_CANDIDATE_SCHEMA_VERSION: &str = "1.0.0";
-pub const ROUTE_EVIDENCE_SCHEMA_VERSION: &str = "1.0.0";
+pub const ROUTE_EVIDENCE_SCHEMA_VERSION: &str = "2.0.0";
+/// Version of the redacted compatibility-decision evidence projection.
+pub const COMPATIBILITY_DECISION_EVIDENCE_SCHEMA_VERSION: &str = "1.0.0";
 pub const EXECUTION_SNAPSHOT_SCHEMA_VERSION: &str = "1.0.0";
 
 /// Operator-requested policy profile. Profiles order constraint strictness;
@@ -240,8 +242,190 @@ pub struct RouteResolutionRequest<'a> {
     pub workspace: Option<&'a WorkspaceManifestV1>,
 }
 
+/// Redacted, durable projection of the SOMA compatibility decision.
+///
+/// Carries digests and non-secret contract fields only. The raw
+/// `AuthorityPair`, authority envelopes, scopes, credentials and secret
+/// handles are never serialized here: authority appears only as canonical
+/// digests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompatibilityDecisionEvidenceV1 {
+    pub schema_version: String,
+    pub decision_id: String,
+    pub decision_schema_version: String,
+    pub decision_version: String,
+    pub status: DecisionStatus,
+    pub evaluated_at: String,
+    pub requirements_digest: String,
+    pub capability_set_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_spec_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_spec_versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities_covered: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omissions: Vec<String>,
+    pub degradation_permitted: bool,
+    pub substitution_permitted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declarations: Vec<crate::workflow::soma::capability::DeclarationRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_adapters: Vec<crate::workflow::soma::capability::AdapterSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<soma::Diagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_required: Option<crate::workflow::soma::profile::Boundaries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_declared: Option<crate::workflow::soma::profile::Boundaries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_constraints:
+        Option<crate::workflow::soma::capability::RequirementConstraints>,
+    pub authority_declared_digest: String,
+    pub authority_effective_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
+}
+
+impl CompatibilityDecisionEvidenceV1 {
+    /// Redacted projection of one SOMA decision; authority is reduced to
+    /// canonical digests at construction time.
+    pub fn from_decision(
+        decision: &crate::workflow::soma::capability::CompatibilityDecision,
+    ) -> anyhow::Result<Self> {
+        Self {
+            schema_version: COMPATIBILITY_DECISION_EVIDENCE_SCHEMA_VERSION.to_string(),
+            decision_id: decision.id.clone(),
+            decision_schema_version: decision.schema_version.clone(),
+            decision_version: decision.version.clone(),
+            status: decision.status,
+            evaluated_at: decision.evaluated_at.clone(),
+            requirements_digest: decision.requirements_digest.clone(),
+            capability_set_digest: decision.capability_set_digest.clone(),
+            selected_spec_version: decision.selected_spec_version.clone(),
+            declared_spec_versions: decision.declared_spec_versions.clone(),
+            required_capabilities: decision.required_capabilities.clone(),
+            capabilities_covered: decision.capabilities_covered.clone(),
+            optional_capabilities: decision.optional_capabilities.clone(),
+            omissions: decision.omissions.clone(),
+            degradation_permitted: decision.degradation_permitted,
+            substitution_permitted: decision.substitution_permitted,
+            declarations: decision.declarations.clone(),
+            selected_adapters: decision.selected_adapters.clone(),
+            diagnostics: decision.diagnostics.clone(),
+            workspace_required: decision.workspace_required.clone(),
+            workspace_declared: decision.workspace_declared.clone(),
+            requirement_constraints: decision.requirement_constraints.clone(),
+            authority_declared_digest: canonical_value_digest(&decision.authority.declared)?,
+            authority_effective_digest: canonical_value_digest(&decision.authority.effective)?,
+            content_digest: None,
+        }
+        .try_sealed()
+    }
+
+    fn try_sealed(mut self) -> anyhow::Result<Self> {
+        self.content_digest = None;
+        self.content_digest = Some(self.try_compute_digest()?);
+        Ok(self)
+    }
+
+    /// Canonical digest of the complete redacted projection.
+    pub fn try_compute_digest(&self) -> anyhow::Result<String> {
+        let mut value = serde_json::to_value(self).context("decision evidence serializes")?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("contentDigest");
+        }
+        soma::try_canonical_digest(&value)
+            .map_err(|error| anyhow::anyhow!("canonical digest failed: {error}"))
+    }
+
+    /// Digest of the stable decision semantics, excluding the time-bound
+    /// evaluation instant and the sealed digest itself. Deliberately distinct
+    /// from the full decision digest, which includes `evaluatedAt`.
+    pub fn semantic_digest(&self) -> anyhow::Result<String> {
+        let mut projection = self.clone();
+        projection.evaluated_at = String::new();
+        projection.content_digest = None;
+        let value = serde_json::to_value(&projection).context("semantic projection serializes")?;
+        soma::try_canonical_digest(&value)
+            .map_err(|error| anyhow::anyhow!("canonical digest failed: {error}"))
+    }
+
+    /// Fail-closed structural, redaction and cross-field verification.
+    pub fn verify(&self) -> anyhow::Result<()> {
+        use anyhow::{bail, ensure};
+        ensure!(
+            self.schema_version == COMPATIBILITY_DECISION_EVIDENCE_SCHEMA_VERSION,
+            "unsupported decision evidence schema version {} (supported {COMPATIBILITY_DECISION_EVIDENCE_SCHEMA_VERSION})",
+            self.schema_version
+        );
+        ensure!(!self.decision_id.is_empty(), "decisionId must not be empty");
+        ensure!(
+            is_rfc3339_z(&self.evaluated_at),
+            "evaluatedAt is not a genuine RFC 3339 UTC-Z instant"
+        );
+        for (label, value) in [
+            ("requirementsDigest", &self.requirements_digest),
+            ("capabilitySetDigest", &self.capability_set_digest),
+            ("authorityDeclaredDigest", &self.authority_declared_digest),
+            ("authorityEffectiveDigest", &self.authority_effective_digest),
+        ] {
+            ensure!(is_hex64(value), "{label} is not a lower hex sha256 digest");
+        }
+        match self.status {
+            DecisionStatus::Compatible => ensure!(
+                self.omissions.is_empty(),
+                "compatible decision evidence records omissions"
+            ),
+            DecisionStatus::CompatibleWithDegradation => {
+                ensure!(
+                    self.degradation_permitted,
+                    "degraded decision evidence without degradation permission"
+                );
+                ensure!(
+                    !self.omissions.is_empty(),
+                    "degraded decision evidence without omissions"
+                );
+                for omitted in &self.omissions {
+                    ensure!(
+                        self.optional_capabilities.contains(omitted),
+                        "omitted capability {omitted:?} is not optional"
+                    );
+                    ensure!(
+                        !self.required_capabilities.contains(omitted),
+                        "omitted capability {omitted:?} is required"
+                    );
+                    ensure!(
+                        !self.capabilities_covered.contains(omitted),
+                        "omitted capability {omitted:?} is also recorded as covered"
+                    );
+                }
+            }
+            DecisionStatus::Incompatible => {
+                bail!("an incompatible decision must not be sealed as route evidence")
+            }
+        }
+        for required in &self.required_capabilities {
+            ensure!(
+                self.capabilities_covered.contains(required),
+                "required capability {required:?} is not covered by the decision"
+            );
+        }
+        let expected = self.try_compute_digest()?;
+        match &self.content_digest {
+            Some(actual) if *actual == expected => Ok(()),
+            _ => bail!("decision evidence contentDigest does not verify"),
+        }
+    }
+}
+
 /// Sealed evidence of one route resolution. Carries identity and digest
-/// material only — never raw authority envelopes.
+/// material only - never raw authority envelopes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteEvidenceV1 {
@@ -259,6 +443,8 @@ pub struct RouteEvidenceV1 {
     pub capability_set_digest: String,
     pub decision_id: String,
     pub decision_digest: String,
+    pub decision_evidence: CompatibilityDecisionEvidenceV1,
+    pub decision_evidence_digest: String,
     pub authority_declared_digest: String,
     pub authority_effective_digest: String,
     pub snapshot_digest: String,
@@ -299,6 +485,7 @@ impl RouteEvidenceV1 {
             ("declarationDigest", &self.declaration_digest),
             ("capabilitySetDigest", &self.capability_set_digest),
             ("decisionDigest", &self.decision_digest),
+            ("decisionEvidenceDigest", &self.decision_evidence_digest),
             ("authorityDeclaredDigest", &self.authority_declared_digest),
             ("authorityEffectiveDigest", &self.authority_effective_digest),
             ("snapshotDigest", &self.snapshot_digest),
@@ -306,6 +493,36 @@ impl RouteEvidenceV1 {
         ] {
             ensure!(is_hex64(value), "{label} is not a lower hex sha256 digest");
         }
+        self.decision_evidence.verify()?;
+        ensure!(
+            self.decision_evidence.content_digest.as_deref()
+                == Some(self.decision_evidence_digest.as_str()),
+            "decisionEvidenceDigest does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.decision_id == self.decision_evidence.decision_id,
+            "decisionId does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.evaluated_at == self.decision_evidence.evaluated_at,
+            "evaluatedAt does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.requirements_digest == self.decision_evidence.requirements_digest,
+            "requirementsDigest does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.capability_set_digest == self.decision_evidence.capability_set_digest,
+            "capabilitySetDigest does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.authority_declared_digest == self.decision_evidence.authority_declared_digest,
+            "authorityDeclaredDigest does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.authority_effective_digest == self.decision_evidence.authority_effective_digest,
+            "authorityEffectiveDigest does not match the embedded decision evidence"
+        );
         let expected = self.try_compute_digest()?;
         match &self.content_digest {
             Some(actual) if *actual == expected => Ok(()),
@@ -600,6 +817,18 @@ fn validate_decision_status(
                     ));
                 }
             }
+            if decision.degradation_permitted != requirements.degradation_permitted {
+                return Err(format!(
+                    "SPEC 007 decision degradation permission {} disagrees with work requirements {}",
+                    decision.degradation_permitted, requirements.degradation_permitted
+                ));
+            }
+            if decision.substitution_permitted != !requirements.forbid_substitution {
+                return Err(format!(
+                    "SPEC 007 decision substitution permission {} disagrees with work requirements forbidSubstitution {}",
+                    decision.substitution_permitted, requirements.forbid_substitution
+                ));
+            }
             let audit = decision.audit();
             if !audit.is_empty() {
                 let detail = audit
@@ -760,7 +989,8 @@ fn evaluate_candidate(
     }
 
     // --- SPEC 007 negotiation over the published declaration. Fail-closed:
-    // anything other than `Compatible` refuses the candidate with diagnostics.
+    // ordinary compatibility is accepted only with no omissions, and degraded
+    // compatibility only under an explicit, non-widening work policy.
     let decision = resolve(&NegotiationInputs {
         id: format!("{}/{}", request.route_set_id, candidate.candidate_id),
         requirements: request.requirements,
@@ -796,13 +1026,18 @@ fn evaluate_candidate(
         .canonical_digest()
         .map_err(|error| vec![format!("capability set digest failed: {error}")])?;
 
-    // The effective profile never claims a capability the negotiation omitted.
+    // The effective profile never claims a capability SOMA omitted. Filter
+    // only by exact identity: SOMA omissions are runtime effect classes while
+    // claimed capabilities are harness invocation capabilities, so no alias or
+    // capability mapping is invented here.
     let mut effective_capabilities = declaration.claimed_capabilities.clone();
     effective_capabilities.retain(|capability| !decision.omissions.contains(capability));
+
+    // Required coverage is a SOMA decision fact, not a harness claim.
     for required in &request.requirements.required_capabilities {
-        if !effective_capabilities.contains(required) {
+        if !decision.capabilities_covered.contains(required) {
             return Err(vec![format!(
-                "required capability {required:?} is not covered by the effective profile"
+                "required capability {required:?} is not covered by the SOMA decision"
             )]);
         }
     }
@@ -988,6 +1223,11 @@ pub fn resolve_route(
     let authority_declared_digest = canonical_value_digest(request.authority_declared)?;
     let authority_effective_digest = canonical_value_digest(request.authority_effective)?;
     let decision_digest = canonical_value_digest(&selected.decision)?;
+    let decision_evidence = CompatibilityDecisionEvidenceV1::from_decision(&selected.decision)?;
+    let decision_evidence_digest = decision_evidence
+        .content_digest
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("decision evidence is missing its contentDigest"))?;
     let hard_limits = request.requirements.hard_limits.clone();
     let runtime_ceilings = selected.declaration.capabilities.budget_ceilings.clone();
     let declared_sources: Vec<&Budgets> = [
@@ -1113,6 +1353,8 @@ pub fn resolve_route(
         capability_set_digest: selected.capability_set_digest,
         decision_id: selected.decision.id.clone(),
         decision_digest,
+        decision_evidence,
+        decision_evidence_digest,
         authority_declared_digest,
         authority_effective_digest,
         snapshot_digest: snapshot.try_compute_digest()?,
