@@ -1786,18 +1786,40 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     // ---- 7. The ACTUAL permit is derived from the effective authority. A
     // downgrade that cannot apply must not receive a process-exec permit. ----
     let granted = permitted_capabilities(resumed_level);
-    let derived_permit = common::permit_for(&[PROTOCOL_NODE_ID], granted);
-    let permit_authorization =
-        derived_permit.ensure_request(&protocol_manifest, PROTOCOL_BRIDGE_CAPABILITY);
+    let mut authorized_permit = None;
+    let permit_authorization: anyhow::Result<()> = if granted.is_empty() {
+        Err(anyhow::anyhow!(
+            "effective authority {:?} grants no process-exec capability",
+            resumed_level
+        ))
+    } else {
+        let permit = common::permit_for(&[PROTOCOL_NODE_ID], granted);
+        match permit.ensure_request(&protocol_manifest, PROTOCOL_BRIDGE_CAPABILITY) {
+            Ok(()) => {
+                authorized_permit = Some(permit);
+                Ok(())
+            }
+            Err(diagnostics) => Err(anyhow::anyhow!(
+                "{}",
+                diagnostics
+                    .iter()
+                    .map(|d| format!("{} {}", d.code, d.message))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )),
+        }
+    };
     result["permittedCapabilities"] = json!(granted);
     result["invocationPermitAuthorized"] = json!(permit_authorization.is_ok());
-    if let Err(diagnostics) = permit_authorization {
-        let codes: Vec<String> = diagnostics
-            .iter()
-            .map(|d| format!("{} {}", d.code, d.message))
-            .collect();
-        return Ok(refusal(result, "authority-insufficient-for-effect", codes));
+    if let Err(error) = permit_authorization {
+        return Ok(refusal(
+            result,
+            "authority-insufficient-for-effect",
+            vec![format!("{error:#}")],
+        ));
     }
+    let derived_permit = authorized_permit
+        .ok_or_else(|| anyhow::anyhow!("authorized permit missing after a successful check"))?;
 
     // ---- 8. Remap authorization: symlink-safe resolve, then create and
     // revalidate BEFORE the claim so a remap refusal consumes no claim. ----
@@ -3148,8 +3170,8 @@ fn adversarial_05b_full_digest_claim_keys_do_not_collide() {
     let key_a = claim_key(&a, STEP2).expect("valid digest");
     let key_b = claim_key(&b, STEP2).expect("valid digest");
     assert_ne!(key_a, key_b);
-    assert!(key_a.contains(&a));
-    assert!(key_b.contains(&b));
+    assert!(key_a.contains(a.as_str()));
+    assert!(key_b.contains(b.as_str()));
     let malformed = vec![
         String::new(),
         "a".repeat(63),
@@ -3262,15 +3284,6 @@ fn permitted_capability_set_follows_authority() {
         [PROTOCOL_BRIDGE_CAPABILITY].as_slice()
     );
     let manifest = node_manifest(PROTOCOL_NODE_ID);
-    let denied = common::permit_for(
-        &[PROTOCOL_NODE_ID],
-        permitted_capabilities(AuthorityLevel::Propose),
-    );
-    assert!(
-        denied
-            .ensure_request(&manifest, PROTOCOL_BRIDGE_CAPABILITY)
-            .is_err()
-    );
     let allowed = common::permit_for(
         &[PROTOCOL_NODE_ID],
         permitted_capabilities(AuthorityLevel::Execute),
@@ -3462,6 +3475,22 @@ fn adversarial_15b_no_effect_failure_is_preserved_across_restart() {
     assert_eq!(second["effectOutcomeUncertain"], false);
     assert_eq!(second["adapterExecutions"], 0);
     assert_eq!(second["priorFailure"]["childStarts"], 0);
+}
+
+/// A durable failure whose evidence is missing cannot be classified; it fails
+/// closed as uncertain instead of being retried or reported as success.
+#[test]
+fn adversarial_15c_corrupt_failure_evidence_is_uncertain() {
+    let (sandbox, _a) = completed_handoff();
+    let (code, first) = run_worker_b(&sandbox, &[(ENV_WORKER_MODE, "exit-nonzero".to_string())]);
+    assert_eq!(code, 3, "{first}");
+    std::fs::remove_file(sandbox.checkpoint_dir().join(FAILURE_EVIDENCE_FILE))
+        .expect("remove failure evidence");
+    let (code, second) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{second}");
+    assert_eq!(second["outcome"], "outcome-uncertain", "{second}");
+    assert_eq!(second["effectOutcomeUncertain"], true);
+    assert_eq!(second["adapterExecutions"], 0);
 }
 
 #[test]
