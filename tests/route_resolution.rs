@@ -1729,3 +1729,79 @@ fn decision_evidence_serializes_no_raw_authority_material() {
     assert!(text.contains("authorityDeclaredDigest"));
     assert!(text.contains("authorityEffectiveDigest"));
 }
+
+fn degraded_evidence_with_freshness(
+) -> prometheos_lite::workflow::route_resolution::RouteEvidenceV1 {
+    let registry = registry(vec![degrading_declaration()]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": true,
+        "freshness": {
+            "notAfter": "2026-10-23T00:00:00Z",
+            "trustedSources": ["degrade-harness"]
+        }
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = degradation_request(&reqs, &declared, &effective);
+    resolve_route(&request, &registry)
+        .expect("fresh degraded route resolves")
+        .evidence
+}
+
+fn assert_structural_failure(
+    mut evidence: prometheos_lite::workflow::route_resolution::CompatibilityDecisionEvidenceV1,
+    label: &str,
+) {
+    evidence.content_digest = Some(
+        evidence
+            .try_compute_digest()
+            .expect("recomputed canonical digest"),
+    );
+    assert!(
+        evidence.verify().is_err(),
+        "{label} must fail structurally despite a recomputed digest"
+    );
+}
+
+#[test]
+fn degrading_declaration_is_valid_and_registers() {
+    let declaration = degrading_declaration();
+    let findings = declaration.validate();
+    assert!(findings.is_empty(), "declaration must validate: {findings:?}");
+    let mut registry = HarnessRegistry::new();
+    registry
+        .register(Box::new(ProbeHarness::new(declaration)))
+        .expect("degrading declaration registers");
+}
+
+#[test]
+fn structural_verification_rejects_semantic_mutations_with_recomputed_digest() {
+    let base = degraded_evidence_with_freshness().decision_evidence;
+    let mut evidence = base.clone();
+    evidence.declarations.clear();
+    assert_structural_failure(evidence, "empty declarations");
+    let mut evidence = base.clone();
+    evidence.declarations[0].digest = "0".repeat(64);
+    assert_structural_failure(evidence, "declaration digest mismatch");
+    let mut evidence = base.clone();
+    evidence.declarations[0].declared_at = "2026-10-23T00:00:00Z".to_string();
+    assert_structural_failure(evidence, "future declaration timestamp");
+    let mut evidence = base.clone();
+    evidence.freshness.as_mut().unwrap().not_after = "2026-10-21T00:00:00Z".to_string();
+    assert_structural_failure(evidence, "expired freshness cutoff");
+    let mut evidence = base.clone();
+    evidence.freshness.as_mut().unwrap().trusted_sources = Some(vec!["other".to_string()]);
+    assert_structural_failure(evidence, "untrusted declaration source");
+    let mut evidence = base.clone();
+    evidence.selected_spec_version = Some("9.9.9".to_string());
+    assert_structural_failure(evidence, "selected spec version absent from declared");
+    let mut evidence = base.clone();
+    evidence.decision_version = "99.0.0".to_string();
+    assert_structural_failure(evidence, "unsupported decision version");
+    let mut evidence = base;
+    evidence.substitution_permitted = true;
+    evidence.substitutions =
+        vec![serde_json::from_value(json!({"from": "a", "to": "b"})).unwrap()];
+    assert_structural_failure(evidence, "substitution without a reason");
+}

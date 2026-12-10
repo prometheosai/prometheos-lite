@@ -286,6 +286,15 @@ pub struct CompatibilityDecisionEvidenceV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement_constraints:
         Option<crate::workflow::soma::capability::RequirementConstraints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<crate::workflow::soma::capability::Freshness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_support: Option<crate::workflow::soma::capability::CapabilitySupport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substitutions: Vec<crate::workflow::soma::capability::Substitution>,
+    /// Full SOMA decision digest this projection was derived from. Binds the
+    /// redacted projection to the original decision without embedding it.
+    pub source_decision_digest: String,
     pub authority_declared_digest: String,
     pub authority_effective_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +330,10 @@ impl CompatibilityDecisionEvidenceV1 {
             workspace_required: decision.workspace_required.clone(),
             workspace_declared: decision.workspace_declared.clone(),
             requirement_constraints: decision.requirement_constraints.clone(),
+            freshness: decision.freshness.clone(),
+            capability_support: decision.capability_support.clone(),
+            substitutions: decision.substitutions.clone(),
+            source_decision_digest: canonical_value_digest(decision)?,
             authority_declared_digest: canonical_value_digest(&decision.authority.declared)?,
             authority_effective_digest: canonical_value_digest(&decision.authority.effective)?,
             content_digest: None,
@@ -437,6 +450,97 @@ impl CompatibilityDecisionEvidenceV1 {
                 "declared specification version {declared:?} is not semver-shaped"
             );
         }
+        if let Some(selected) = &self.selected_spec_version {
+            ensure!(
+                self.declared_spec_versions.contains(selected),
+                "selected specification version {selected:?} is not among the declared versions"
+            );
+        }
+        let supported = crate::workflow::soma::types::SemVer::parse(
+            crate::workflow::soma::capability::SUPPORTED_CAPABILITY_SCHEMA_VERSION,
+        )
+        .map_err(|error| anyhow::anyhow!("supported capability version is invalid: {error:?}"))?;
+        let decision_semver = crate::workflow::soma::types::SemVer::parse(&self.decision_version)
+            .map_err(|error| {
+                anyhow::anyhow!("decision version {:?} is invalid: {error:?}", self.decision_version)
+            })?;
+        ensure!(
+            decision_semver.is_compatible_with(&supported),
+            "decision version {:?} is not compatible with the supported capability bundle",
+            self.decision_version
+        );
+        ensure!(
+            !self.declarations.is_empty(),
+            "an accepted decision evidence projection must carry declaration provenance"
+        );
+        ensure!(
+            self.declarations
+                .iter()
+                .any(|declaration| declaration.digest == self.capability_set_digest),
+            "no declaration provenance digest matches the capability-set digest"
+        );
+        let mut unique_declarations = self.declarations.clone();
+        unique_declarations.sort_by(|a, b| {
+            (&a.digest, &a.source, &a.declared_at).cmp(&(&b.digest, &b.source, &b.declared_at))
+        });
+        unique_declarations.dedup_by(|a, b| {
+            a.digest == b.digest && a.source == b.source && a.declared_at == b.declared_at
+        });
+        ensure!(
+            unique_declarations.len() == self.declarations.len(),
+            "declaration references must be unique"
+        );
+        for declaration in &self.declarations {
+            ensure!(
+                declaration.declared_at <= self.evaluated_at,
+                "declaration source {:?} is future-dated relative to the decision",
+                declaration.source
+            );
+        }
+        if let Some(freshness) = &self.freshness {
+            ensure!(
+                is_rfc3339_z(&freshness.not_after),
+                "freshness notAfter is not RFC 3339 UTC-Z"
+            );
+            ensure!(
+                self.evaluated_at <= freshness.not_after,
+                "decision was evaluated after the freshness cutoff"
+            );
+            for declaration in &self.declarations {
+                ensure!(
+                    declaration.declared_at <= freshness.not_after,
+                    "declaration source {:?} is dated after the freshness cutoff",
+                    declaration.source
+                );
+                if let Some(trusted) = &freshness.trusted_sources {
+                    ensure!(
+                        trusted.contains(&declaration.source),
+                        "declaration source {:?} is not listed in trustedSources",
+                        declaration.source
+                    );
+                }
+            }
+        }
+        if !self.substitutions.is_empty() {
+            ensure!(
+                self.substitution_permitted,
+                "substitutions were recorded without substitution permission"
+            );
+            for substitution in &self.substitutions {
+                ensure!(
+                    !substitution.from.is_empty() && !substitution.to.is_empty(),
+                    "substitution identities must not be empty"
+                );
+                ensure!(
+                    substitution
+                        .reason
+                        .as_deref()
+                        .map(|reason| !reason.is_empty())
+                        .unwrap_or(false),
+                    "every substitution must carry a non-empty reason"
+                );
+            }
+        }
         for declaration in &self.declarations {
             ensure!(
                 is_hex64(&declaration.digest),
@@ -508,6 +612,7 @@ pub struct RouteEvidenceV1 {
     pub declaration_digest: String,
     pub capability_set_digest: String,
     pub decision_id: String,
+    pub decision_status: DecisionStatus,
     pub decision_digest: String,
     pub decision_evidence: CompatibilityDecisionEvidenceV1,
     pub decision_evidence_digest: String,
@@ -568,6 +673,14 @@ impl RouteEvidenceV1 {
         ensure!(
             self.decision_id == self.decision_evidence.decision_id,
             "decisionId does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.decision_status == self.decision_evidence.status,
+            "decisionStatus does not match the embedded decision evidence"
+        );
+        ensure!(
+            self.decision_digest == self.decision_evidence.source_decision_digest,
+            "decisionDigest does not match the projection's source decision digest"
         );
         ensure!(
             self.evaluated_at == self.decision_evidence.evaluated_at,
@@ -1489,6 +1602,7 @@ pub fn resolve_route(
         declaration_digest: selected.declaration_digest,
         capability_set_digest: selected.capability_set_digest,
         decision_id: selected.decision.id.clone(),
+        decision_status: selected.decision.status,
         decision_digest,
         decision_evidence,
         decision_evidence_digest,
