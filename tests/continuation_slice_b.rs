@@ -992,6 +992,8 @@ async fn worker_a_main() -> anyhow::Result<Value> {
         "artifactDigest": artifact_digest,
         "nativeOutputDigest": native_output_digest,
         "nativeEvidenceDigest": outcome.evidence_entry_digest,
+        "nativeContinuationDigest": native_continuation.portable_state_digest,
+        "nativeContinuationHarness": native_continuation.harness_id,
         "journalEntryDigest": journal_entry.entry_digest,
         "portableStateDigest": portable_state_digest,
         "harnessACheckpointDigest": harness_a.content_digest,
@@ -1803,11 +1805,28 @@ fn cross_process_continuation_native_to_protocol() {
     );
 
     let b_pid = b["pid"].as_u64().expect("worker B pid");
+    let parent_pid = std::process::id() as u64;
     assert_ne!(
         a_pid, b_pid,
         "workers A and B must be distinct OS processes"
     );
-    assert_ne!(b_pid, std::process::id() as u64);
+    assert_ne!(a_pid, parent_pid);
+    assert_ne!(b_pid, parent_pid);
+    assert_eq!(
+        b["continuationDigest"].as_str(),
+        Some(handoff.portable_state_digest.as_str()),
+        "B resumed against the exact canonical state digest"
+    );
+    assert!(
+        b["protocolCheckpointDigest"].is_string(),
+        "B exported an actual protocol checkpoint"
+    );
+    assert!(
+        b["terminalEvidence"]
+            .as_str()
+            .is_some_and(|terminal| terminal.starts_with("outcome:completed:")),
+        "durable completion is recorded"
+    );
 
     let b_root = PathBuf::from(b["workspaceRoot"].as_str().expect("B root"));
     assert!(b_root.is_dir(), "recreated workspace exists");
