@@ -102,6 +102,23 @@ fn main() {
         .unwrap_or("echo")
         .to_string();
 
+    // Test-only execution marker: when the caller supplies `input.marker`, the
+    // worker appends its PID before doing anything else. This lets integration
+    // tests measure whether a REAL child process started even when the bridge
+    // rejects its response and the governed journal stays empty. It is fixture
+    // instrumentation, not a production capability.
+    if let Some(marker) = request
+        .get("input")
+        .and_then(|input| input.get("marker"))
+        .and_then(|marker| marker.as_str())
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(marker)
+    {
+        let _ = writeln!(file, "{}", std::process::id());
+    }
+
     match mode.as_str() {
         "sleep" => {
             // Hold the process open so the handler's deadline/cancel must
@@ -159,6 +176,20 @@ fn main() {
         "wrong-id" => {
             let mut r = base_response(&request);
             r["requestId"] = serde_json::json!("forged-request-id");
+            r["status"] = serde_json::json!("ok");
+            r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
+            r
+        }
+        "wrong-correlation" => {
+            let mut r = base_response(&request);
+            r["correlationId"] = serde_json::json!("forged-correlation-id");
+            r["status"] = serde_json::json!("ok");
+            r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
+            r
+        }
+        "wrong-step" => {
+            let mut r = base_response(&request);
+            r["stepId"] = serde_json::json!("forged-step-id");
             r["status"] = serde_json::json!("ok");
             r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
             r
