@@ -23,7 +23,50 @@ use std::io::{Read, Write};
 /// budget so an oversized request fails loudly instead of OOMing the worker.
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
+/// Test-only execution marker channel.
+///
+/// The worker appends its PID to a FIXED file name in its own current
+/// directory, and only when a `.lite-test-marker` control file is present
+/// there. No path comes from the protocol request or the environment, so this
+/// binary has no request-controlled arbitrary-path write surface; in a normal
+/// deployment the control file does not exist and the marker is inert. It runs
+/// at process entry, before stdin is parsed, so a child that starts but sends a
+/// malformed response is still measured as started.
+const TEST_MARKER_CONTROL: &str = ".lite-test-marker";
+const TEST_MARKER_EFFECTS: &str = ".lite-test-effects.log";
+
+fn record_test_marker() {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let Ok(canonical_cwd) = std::fs::canonicalize(&cwd) else {
+        return;
+    };
+    let control = canonical_cwd.join(TEST_MARKER_CONTROL);
+    match std::fs::symlink_metadata(&control) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        _ => return,
+    }
+    let target = canonical_cwd.join(TEST_MARKER_EFFECTS);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => return,
+        Ok(meta) if !meta.is_file() => return,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&target)
+    {
+        let _ = writeln!(file, "{}", std::process::id());
+    }
+}
+
 fn main() {
+    // Measure the real process boundary before any input is trusted.
+    record_test_marker();
     // P1 regression hooks (slice-G repair): argv-selected modes that NEVER
     // read stdin, so the handler's supervised writer faces a truly
     // non-cooperative pipe (unlike input-mode `sleep`, which drains stdin
@@ -101,23 +144,6 @@ fn main() {
         .and_then(|m| m.as_str())
         .unwrap_or("echo")
         .to_string();
-
-    // Test-only execution marker: when the caller supplies `input.marker`, the
-    // worker appends its PID before doing anything else. This lets integration
-    // tests measure whether a REAL child process started even when the bridge
-    // rejects its response and the governed journal stays empty. It is fixture
-    // instrumentation, not a production capability.
-    if let Some(marker) = request
-        .get("input")
-        .and_then(|input| input.get("marker"))
-        .and_then(|marker| marker.as_str())
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(marker)
-    {
-        let _ = writeln!(file, "{}", std::process::id());
-    }
 
     match mode.as_str() {
         "sleep" => {

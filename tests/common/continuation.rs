@@ -68,9 +68,24 @@ pub enum ClaimOutcome {
 
 /// Deterministic claim key: same checkpoint bytes and step identity produce
 /// the same key in every process, so a replay can never look like new work.
-pub fn claim_key(checkpoint_digest: &str, step_id: &str) -> String {
-    let prefix: String = checkpoint_digest.chars().take(16).collect();
-    format!("continuation-{step_id}-{prefix}")
+///
+/// The COMPLETE validated 64-character lowercase SHA-256 digest is used. A
+/// truncated prefix would let two different checkpoints collide onto one
+/// durable claim and be mistaken for the same completed work.
+pub fn claim_key(checkpoint_digest: &str, step_id: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        checkpoint_digest.len() == 64,
+        "checkpoint digest must be a 64-character SHA-256 hex digest, got {} characters",
+        checkpoint_digest.len()
+    );
+    anyhow::ensure!(
+        checkpoint_digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "checkpoint digest must be lowercase SHA-256 hex"
+    );
+    anyhow::ensure!(!step_id.trim().is_empty(), "step id must not be empty");
+    Ok(format!("continuation-{step_id}-{checkpoint_digest}"))
 }
 
 pub fn registry_path(repo: &Path) -> PathBuf {
@@ -312,8 +327,41 @@ pub fn path_within(p: &Path, allowed: &Path) -> bool {
     !pre.is_empty() && (p == pre || p.starts_with(&format!("{pre}{sep}")))
 }
 
-/// Filesystem-aware containment resolution for a remap target. Returns the
-/// canonical trusted location or refuses; never creates a directory.
+/// Whether metadata describes a link-like entry: a symlink, or on Windows a
+/// reparse point such as a junction. A junction must never be treated as an
+/// ordinary directory: descending through one escapes the approved root.
+fn is_link_like(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy().into_owned();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// Resolve `requested` under `allowed_prefix` WITHOUT following symlinks.
+///
+/// Every existing component is inspected with `symlink_metadata`, so a
+/// symlink is rejected even when it is dangling (`Path::exists` reports false
+/// for a dangling link and a later create would follow it). The returned path
+/// is the canonical existing prefix plus the still-missing tail. The tail is
+/// NOT canonical and must be created through
+/// [`create_and_validate_remap_root`] before it is trusted.
 pub fn resolve_within_allowed(requested: &Path, allowed_prefix: &str) -> anyhow::Result<PathBuf> {
     let allowed = Path::new(allowed_prefix);
     let canon_allowed = std::fs::canonicalize(allowed)
@@ -324,45 +372,147 @@ pub fn resolve_within_allowed(requested: &Path, allowed_prefix: &str) -> anyhow:
         std::env::current_dir()?.join(requested)
     };
     let resolved = lexical_resolve(&abs)?;
-    let mut existing = resolved.as_path();
+
+    let mut prefix = PathBuf::new();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if existing.exists() {
-            break;
-        }
-        match existing.file_name() {
-            Some(name) => {
-                tail.push(name.to_os_string());
-                existing = existing
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("path escapes the filesystem root"))?;
+    let mut components = resolved.components();
+    while let Some(component) = components.next() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                prefix.push(component.as_os_str());
             }
-            None => anyhow::bail!("path escapes the filesystem root"),
+            _ => {
+                let mut candidate = prefix.clone();
+                candidate.push(component.as_os_str());
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) => {
+                        if is_link_like(&meta) {
+                            anyhow::bail!(
+                                "remap path component is a symlink or reparse point \
+                                 (including dangling): {}",
+                                candidate.display()
+                            );
+                        }
+                        prefix = candidate;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        tail.push(component.as_os_str().to_os_string());
+                        for rest in components {
+                            tail.push(rest.as_os_str().to_os_string());
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "cannot inspect remap path component {}",
+                                candidate.display()
+                            )
+                        });
+                    }
+                }
+            }
         }
     }
-    let canon_existing = std::fs::canonicalize(existing).map_err(|e| {
-        anyhow::anyhow!("existing ancestor of the remap root cannot be canonicalized: {e}")
+    let canon_prefix = std::fs::canonicalize(&prefix).with_context(|| {
+        format!(
+            "existing remap prefix cannot be canonicalized: {}",
+            prefix.display()
+        )
     })?;
     anyhow::ensure!(
-        path_within(&canon_existing, &canon_allowed),
-        "existing ancestor of the remap root escapes the approved root"
+        path_within(&canon_prefix, &canon_allowed),
+        "existing remap prefix escapes the approved root"
     );
-    let mut full = canon_existing;
-    for part in tail.into_iter().rev() {
+    let mut full = canon_prefix;
+    for part in tail {
         full.push(part);
     }
     anyhow::ensure!(
         path_within(&full, &canon_allowed),
         "remap root escapes the approved root"
     );
-    #[cfg(windows)]
-    {
-        let s = full.to_string_lossy().into_owned();
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(rest));
+    Ok(strip_verbatim(full))
+}
+
+/// Create every missing component of `resolved` one at a time, validating
+/// each component with `symlink_metadata` before and after creation, and
+/// return the canonical created root.
+///
+/// A component that is (or becomes) a symlink/junction is refused rather than
+/// followed. The parent's canonical path is re-checked against the approved
+/// root immediately before every create. This is the smallest safe correction
+/// on the supported platforms; it is not a claim of a race-free handle-
+/// relative primitive.
+pub fn create_and_validate_remap_root(
+    resolved: &Path,
+    allowed_prefix: &str,
+) -> anyhow::Result<PathBuf> {
+    let canon_allowed = std::fs::canonicalize(allowed_prefix)
+        .map_err(|e| anyhow::anyhow!("approved remap root cannot be canonicalized: {e}"))?;
+    let mut prefix = PathBuf::new();
+    for component in resolved.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                prefix.push(component.as_os_str());
+                continue;
+            }
+            _ => {}
+        }
+        prefix.push(component.as_os_str());
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if is_link_like(&meta) {
+                    anyhow::bail!(
+                        "remap path component is a symlink or reparse point: {}",
+                        prefix.display()
+                    );
+                }
+                anyhow::ensure!(
+                    meta.is_dir(),
+                    "remap path component is not a directory: {}",
+                    prefix.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = prefix.parent() {
+                    let canonical_parent = std::fs::canonicalize(parent).with_context(|| {
+                        format!("remap parent cannot be canonicalized: {}", parent.display())
+                    })?;
+                    anyhow::ensure!(
+                        path_within(&canonical_parent, &canon_allowed),
+                        "remap parent escapes the approved root before creation"
+                    );
+                }
+                std::fs::create_dir(&prefix).with_context(|| {
+                    format!("cannot create remap directory {}", prefix.display())
+                })?;
+                let meta = std::fs::symlink_metadata(&prefix)?;
+                if is_link_like(&meta) || !meta.is_dir() {
+                    anyhow::bail!(
+                        "remap directory was replaced during creation: {}",
+                        prefix.display()
+                    );
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot inspect remap directory {}", prefix.display())
+                });
+            }
         }
     }
-    Ok(full)
+    let canonical = std::fs::canonicalize(resolved).with_context(|| {
+        format!(
+            "created remap root cannot be canonicalized: {}",
+            resolved.display()
+        )
+    })?;
+    anyhow::ensure!(
+        path_within(&canonical, &canon_allowed),
+        "created remap root is not inside the approved root"
+    );
+    Ok(strip_verbatim(canonical))
 }
 
 // ---------------------------------------------------------------------------

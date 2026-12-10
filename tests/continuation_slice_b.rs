@@ -14,8 +14,11 @@
 //!    handoff, negotiates SPEC 007 for its protocol-bridge declaration, claims
 //!    the pending step durably, executes it through the real
 //!    `ProtocolBridgeHarness`, exports/resumes its own checkpoint against the
-//!    exact state digest and records durable completion. A second invocation
-//!    must observe `AlreadyComplete` with zero new adapter executions.
+//!    exact state digest, persists its actual evidence and a distinct
+//!    after-state (STEP2 completed), and binds the durable terminal claim to
+//!    the evidence-bundle digest. A second invocation must observe
+//!    `AlreadyComplete` only after re-verifying that persisted evidence, with
+//!    zero new adapter executions.
 //!
 //! Honest labels:
 //! * The pending step is a deterministic protocol exchange whose input is the
@@ -30,7 +33,8 @@
 //!   boundary; they are not production capability.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,21 +42,22 @@ use serde_json::{Value, json};
 use prometheos_lite::workflow::AuthorityLevel;
 use prometheos_lite::workflow::artifact_integrity::sha256_hex;
 use prometheos_lite::workflow::durable::atomic_write_json;
-use prometheos_lite::workflow::evaluate::ProposalState;
+use prometheos_lite::workflow::evaluate::{ProposalState, now_iso};
 use prometheos_lite::workflow::execution_harness::{
     ExecutionHarness, HarnessCheckpointV1, HarnessDispatch, HarnessOutcome, HarnessStep,
 };
+use prometheos_lite::workflow::governance_compiler::map_lite_authority;
 use prometheos_lite::workflow::native_harness::{
     NATIVE_HARNESS_ID, NATIVE_INSPECT_CAPABILITY, NATIVE_REVISION, NativeHarness,
     NativeInspectConfig, native_capability,
 };
 use prometheos_lite::workflow::node_contracts::NodeManifestV1;
 use prometheos_lite::workflow::node_runner::{CapabilityRegistry, JournalEntryV1, NodeRunner};
-use prometheos_lite::workflow::policy::LocalRestrictions;
+use prometheos_lite::workflow::policy::{LocalRestrictions, resolve_effective};
 use prometheos_lite::workflow::portable_state::{
     self, AuthoritySnapshot, CompatibilityMetadata, DecisionProvenance, DecisionRecord,
     DecisionStatus, ExecutionProvenance, Plan, PortableRef, PortableRefKind, PortableWorkState,
-    ProvenanceKind, RepositorySnapshot, WorkIdentity, WorkStep, WorkStepStatus,
+    ProvenanceKind, RepositorySnapshot, ValidationResult, WorkIdentity, WorkStep, WorkStepStatus,
 };
 use prometheos_lite::workflow::protocol_harness::{
     PROTOCOL_BRIDGE_CAPABILITY, PROTOCOL_HARNESS_ID, PROTOCOL_REVISION, ProtocolBridgeConfig,
@@ -64,6 +69,7 @@ use prometheos_lite::workflow::soma::capability::{
     WorkRequirements, resolve,
 };
 use prometheos_lite::workflow::soma::contracts::AuthorityProfile;
+use prometheos_lite::workflow::soma::types::ExecutionClass;
 use prometheos_lite::workflow::workspace::{
     ADAPTER_REVISION, AdapterKind, GitWorktreeWorkspace, RemapAuthorization,
     WORKSPACE_REF_SCHEMA_VERSION, WORKSPACE_SCHEMA_VERSION, WorkspaceAdapter, WorkspaceManifestV1,
@@ -77,9 +83,9 @@ mod continuation;
 
 use common::task_execution::{git, stage_source_repository};
 use continuation::{
-    ClaimOutcome, check_authority_narrowing, claim_entry, claim_key, mark_executing,
-    record_completed, record_failed, resolve_within_allowed, try_claim,
-    verify_journal_entry_digest,
+    ClaimOutcome, check_authority_narrowing, claim_entry, claim_key,
+    create_and_validate_remap_root, mark_executing, record_completed, record_failed,
+    resolve_within_allowed, try_claim, verify_journal_entry_digest,
 };
 
 // ---------------------------------------------------------------------------
@@ -408,7 +414,15 @@ const INSPECTED_FILE: &str = "src/bucket.rs";
 const FIXED_TIME: &str = "2026-12-10T00:00:00Z";
 const CHECKPOINT_FILE: &str = "slice_b_handoff.json";
 const CHECKPOINT_SCHEMA_VERSION: &str = "lite.continuation.slice-b/1.0.0";
+const EVIDENCE_SCHEMA_VERSION: &str = "lite.continuation.slice-b.evidence/1.0.0";
 const CONTINUATION_REF: &str = "refs/continuation/continuation-slice-b-tokenbucket";
+const AFTER_STATE_FILE: &str = "slice_b_after_state.json";
+const OUTCOME_EVIDENCE_FILE: &str = "evidence/slice_b_harness_outcome.json";
+const JOURNAL_EVIDENCE_FILE: &str = "evidence/slice_b_journal_entry.json";
+const PROTOCOL_CHECKPOINT_EVIDENCE_FILE: &str = "evidence/slice_b_protocol_checkpoint.json";
+const CONTINUATION_EVIDENCE_FILE: &str = "evidence/slice_b_continuation.json";
+const EVIDENCE_BUNDLE_FILE: &str = "slice_b_evidence_bundle.json";
+const FAILURE_EVIDENCE_FILE: &str = "slice_b_failure_evidence.json";
 
 const ENV_ROLE: &str = "PROMETHEOS_SLICE_B_ROLE";
 const ENV_SANDBOX: &str = "PROMETHEOS_SLICE_B_SANDBOX";
@@ -417,12 +431,16 @@ const ENV_CHECKPOINT: &str = "PROMETHEOS_SLICE_B_CHECKPOINT";
 const ENV_CHECKPOINT_DIR: &str = "PROMETHEOS_SLICE_B_CHECKPOINT_DIR";
 const ENV_SOURCE: &str = "PROMETHEOS_SLICE_B_SOURCE";
 const ENV_REMAP_ROOT: &str = "PROMETHEOS_SLICE_B_WORKSPACES";
-const ENV_MARKER: &str = "PROMETHEOS_SLICE_B_MARKER";
 const ENV_RESUME_AUTHORITY: &str = "PROMETHEOS_SLICE_B_RESUME_AUTHORITY_JSON";
 const ENV_CRASH_AFTER_CLAIM: &str = "PROMETHEOS_SLICE_B_CRASH_AFTER_CLAIM";
 const ENV_CRASH_AFTER_MARK: &str = "PROMETHEOS_SLICE_B_CRASH_AFTER_MARK";
 const ENV_CRASH_AFTER_ADAPTER: &str = "PROMETHEOS_SLICE_B_CRASH_AFTER_ADAPTER";
+const ENV_CRASH_AFTER_EVIDENCE: &str = "PROMETHEOS_SLICE_B_CRASH_AFTER_EVIDENCE";
 const ENV_WORKER_MODE: &str = "PROMETHEOS_SLICE_B_PROTOCOL_MODE";
+const ENV_PROTOCOL_EXE: &str = "PROMETHEOS_SLICE_B_PROTOCOL_EXE";
+const ENV_SWAP_REMAP: &str = "PROMETHEOS_SLICE_B_SWAP_REMAP";
+const ENV_SWAP_TARGET: &str = "PROMETHEOS_SLICE_B_SWAP_TARGET";
+const ENV_CHILD_HANG: &str = "PROMETHEOS_SLICE_B_CHILD_HANG";
 const ROLE_A: &str = "worker-a";
 const ROLE_B: &str = "worker-b";
 
@@ -430,17 +448,24 @@ fn fixture_repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_ROOT)
 }
 
+/// Test-only marker channel shared with `protocol_test_worker`: the worker
+/// appends its PID to a FIXED file in its cwd only when the control file is
+/// present THERE. No path is supplied by the request.
+const TEST_MARKER_CONTROL: &str = ".lite-test-marker";
+const TEST_MARKER_EFFECTS: &str = ".lite-test-effects.log";
+
+fn enable_marker(workspace_root: &Path) {
+    std::fs::write(workspace_root.join(TEST_MARKER_CONTROL), b"").expect("marker control file");
+}
+
+fn workspace_marker(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(TEST_MARKER_EFFECTS)
+}
+
 fn marker_lines(path: &Path) -> usize {
     std::fs::read_to_string(path)
         .map(|text| text.lines().count())
         .unwrap_or(0)
-}
-
-/// A marker location whose parent directory outlives the test body.
-fn fresh_marker() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().expect("marker tempdir");
-    let path = dir.path().join("effects.log");
-    (dir, path)
 }
 
 fn write_result(env_key: &str, body: &Value) -> anyhow::Result<()> {
@@ -529,6 +554,11 @@ impl SliceBHandoff {
             "portable state digest does not match the recorded digest"
         );
 
+        anyhow::ensure!(
+            self.portable_state.repository.local_path.is_none(),
+            "portable state must not carry a physical workspace path"
+        );
+
         self.harness_a.verify()?;
         anyhow::ensure!(
             self.harness_a.harness_id == NATIVE_HARNESS_ID,
@@ -612,13 +642,255 @@ impl SliceBHandoff {
     }
 }
 
+/// One persisted evidence document, content-addressed by its exact bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EvidenceArtifact {
+    kind: String,
+    /// Relative to the checkpoint directory; never absolute, never `..`.
+    path: String,
+    digest: String,
+}
+
+/// Durable B-side evidence bundle: binds the after-state digest and every
+/// persisted evidence artifact. The registry's terminal claim binds THIS
+/// bundle digest, so a claim cannot exist without its evidence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SliceBEvidenceBundle {
+    schema_version: String,
+    handoff_digest: String,
+    after_state_path: String,
+    after_state_digest: String,
+    artifacts: Vec<EvidenceArtifact>,
+    bundle_digest: String,
+}
+
+impl SliceBEvidenceBundle {
+    fn compute_digest(&self) -> anyhow::Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("bundleDigest");
+        }
+        prometheos_lite::workflow::soma::try_canonical_digest(&value)
+            .map_err(|e| anyhow::anyhow!("canonical digest failed: {e}"))
+    }
+
+    fn verify(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.schema_version == EVIDENCE_SCHEMA_VERSION,
+            "unsupported evidence bundle schema version {:?}",
+            self.schema_version
+        );
+        anyhow::ensure!(
+            self.bundle_digest == self.compute_digest()?,
+            "evidence bundle digest does not verify"
+        );
+        anyhow::ensure!(
+            self.after_state_path == AFTER_STATE_FILE,
+            "evidence bundle names an unexpected after-state path {:?}",
+            self.after_state_path
+        );
+        anyhow::ensure!(
+            !self.artifacts.is_empty(),
+            "evidence bundle carries no artifacts"
+        );
+        Ok(())
+    }
+}
+
+/// Durable failure evidence: preserves the classification and child-start
+/// count of an attempt that did not durably complete, so re-entry can
+/// distinguish a known-no-effect failure from an uncertain post-start one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SliceBFailureEvidence {
+    schema_version: String,
+    handoff_digest: String,
+    effect_class: String,
+    child_starts: usize,
+    adapter_executions: usize,
+    journal_entries: usize,
+    error: String,
+    recorded_at: String,
+    evidence_digest: String,
+}
+
+impl SliceBFailureEvidence {
+    fn compute_digest(&self) -> anyhow::Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("evidenceDigest");
+        }
+        prometheos_lite::workflow::soma::try_canonical_digest(&value)
+            .map_err(|e| anyhow::anyhow!("canonical digest failed: {e}"))
+    }
+
+    fn verify(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.schema_version == EVIDENCE_SCHEMA_VERSION,
+            "unsupported failure evidence schema version {:?}",
+            self.schema_version
+        );
+        anyhow::ensure!(
+            self.evidence_digest == self.compute_digest()?,
+            "failure evidence digest does not verify"
+        );
+        Ok(())
+    }
+}
+
+/// Write `value` atomically and return the SHA-256 of the exact persisted
+/// bytes (read back, never of an in-memory approximation).
+fn write_evidence_document<T: Serialize>(
+    checkpoint_dir: &Path,
+    relative: &str,
+    value: &T,
+) -> anyhow::Result<String> {
+    let path = checkpoint_dir.join(relative);
+    atomic_write_json(&path, value)?;
+    Ok(sha256_hex(&std::fs::read(&path)?))
+}
+
+/// Construct the distinct post-execution portable state. A's completed step is
+/// preserved, STEP2 becomes completed, and B's actual evidence is referenced.
+fn build_after_state(
+    before: &PortableWorkState,
+    outcome_digest: &str,
+    artifacts: &[EvidenceArtifact],
+    started_at: &str,
+) -> PortableWorkState {
+    let t = now_iso();
+    let mut after = before.clone();
+    for step in after.steps.iter_mut() {
+        if step.step_id == STEP2 {
+            step.status = WorkStepStatus::Completed;
+            if step.started_at.is_none() {
+                step.started_at = Some(t.clone());
+            }
+            step.completed_at = Some(t.clone());
+            step.notes.push(format!(
+                "completed by worker B through {PROTOCOL_HARNESS_ID}@{PROTOCOL_REVISION}"
+            ));
+        }
+    }
+    after.updated_at = t.clone();
+    after.work.updated_at = t.clone();
+    after.execution_history.push(ExecutionProvenance {
+        execution_id: format!("run-slice-b-worker-b-{}", std::process::id()),
+        provider: None,
+        model: None,
+        harness: Some(PROTOCOL_HARNESS_ID.to_string()),
+        harness_version: Some(PROTOCOL_REVISION.to_string()),
+        started_at: Some(started_at.to_string()),
+        completed_at: Some(t.clone()),
+    });
+    after.validation_results.push(ValidationResult {
+        result_id: "val-slice-b-step-2".to_string(),
+        passed: true,
+        summary: "protocol bridge completed the pending step with a verified outcome and \
+                  journal entry"
+            .to_string(),
+        evidence: Some(PortableRef {
+            kind: PortableRefKind::Validation,
+            uri: OUTCOME_EVIDENCE_FILE.to_string(),
+            digest: Some(outcome_digest.to_string()),
+            media_type: Some("application/json".to_string()),
+        }),
+        executed_at: t,
+    });
+    for artifact in artifacts {
+        after.artifact_refs.push(PortableRef {
+            kind: PortableRefKind::Artifact,
+            uri: artifact.path.clone(),
+            digest: Some(artifact.digest.clone()),
+            media_type: Some("application/json".to_string()),
+        });
+    }
+    after
+}
+
+/// Re-verify a durable terminal claim against its persisted evidence. Any
+/// missing, corrupt or mismatched document is an error: a replay must never
+/// report success without valid evidence.
+fn verify_terminal_evidence(
+    checkpoint_dir: &Path,
+    handoff: &SliceBHandoff,
+    terminal: &str,
+) -> anyhow::Result<SliceBEvidenceBundle> {
+    let claimed = terminal
+        .strip_prefix("outcome:completed:")
+        .ok_or_else(|| anyhow::anyhow!("terminal claim is not a completed outcome: {terminal}"))?;
+    let bundle_path = checkpoint_dir.join(EVIDENCE_BUNDLE_FILE);
+    let text = std::fs::read_to_string(&bundle_path).map_err(|e| {
+        anyhow::anyhow!(
+            "terminal evidence bundle is missing ({}): {e}",
+            bundle_path.display()
+        )
+    })?;
+    let bundle: SliceBEvidenceBundle = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("terminal evidence bundle is corrupt: {e}"))?;
+    bundle.verify()?;
+    anyhow::ensure!(
+        bundle.bundle_digest == claimed,
+        "terminal claim does not bind the persisted evidence bundle"
+    );
+    anyhow::ensure!(
+        bundle.handoff_digest == handoff.checkpoint_digest,
+        "terminal evidence belongs to a different handoff"
+    );
+    for artifact in &bundle.artifacts {
+        anyhow::ensure!(
+            artifact.path.starts_with("evidence/") && !artifact.path.contains(".."),
+            "evidence artifact escapes the checkpoint directory: {}",
+            artifact.path
+        );
+        let path = checkpoint_dir.join(&artifact.path);
+        let bytes = std::fs::read(&path)
+            .map_err(|e| anyhow::anyhow!("missing evidence artifact {}: {e}", path.display()))?;
+        anyhow::ensure!(
+            sha256_hex(&bytes) == artifact.digest,
+            "evidence artifact digest mismatch: {}",
+            artifact.path
+        );
+    }
+    let after_path = checkpoint_dir.join(&bundle.after_state_path);
+    let after_text = std::fs::read_to_string(&after_path)
+        .map_err(|e| anyhow::anyhow!("after-state is missing ({}): {e}", after_path.display()))?;
+    let after = portable_state::from_json(&after_text)
+        .map_err(|e| anyhow::anyhow!("after-state does not import: {e:#}"))?;
+    anyhow::ensure!(
+        portable_state::state_digest(&after)? == bundle.after_state_digest,
+        "after-state digest does not match the evidence bundle"
+    );
+    for step in [STEP1, STEP2] {
+        anyhow::ensure!(
+            after
+                .steps
+                .iter()
+                .any(|s| s.step_id == step && s.status == WorkStepStatus::Completed),
+            "after-state does not record {step} as completed"
+        );
+    }
+    for artifact in &bundle.artifacts {
+        anyhow::ensure!(
+            after
+                .artifact_refs
+                .iter()
+                .any(|r| r.digest.as_deref() == Some(artifact.digest.as_str())),
+            "after-state does not reference evidence artifact {}",
+            artifact.path
+        );
+    }
+    Ok(bundle)
+}
+
 fn build_portable_state(
     base_revision: &str,
     artifact_digest: &str,
     native_output_digest: &str,
     native_outcome: &HarnessOutcome,
     journal_entry: &JournalEntryV1,
-    worktree_root: &Path,
 ) -> PortableWorkState {
     let t = FIXED_TIME.to_string();
     PortableWorkState {
@@ -636,7 +908,9 @@ fn build_portable_state(
             identity: REPO_IDENTITY_URL.to_string(),
             branch: "continuation-slice-b".to_string(),
             revision: base_revision.to_string(),
-            local_path: Some(worktree_root.to_string_lossy().into_owned()),
+            // No physical workspace path: A's worktree is deleted after the
+            // handoff, and workspace identity/remap carries recreation.
+            local_path: None,
         },
         plan: Some(Plan {
             plan_id: "plan-continuation-slice-b-1".to_string(),
@@ -917,7 +1191,6 @@ async fn worker_a_main() -> anyhow::Result<Value> {
         &native_output_digest,
         &outcome,
         &journal_entry,
-        &worktree_root,
     );
     let portable_state_digest = portable_state::state_digest(&portable_state)?;
     let harness_a = harness.checkpoint(&outcome, &portable_state_digest).await?;
@@ -1014,7 +1287,6 @@ struct WorkerBInputs {
     checkpoint_dir: PathBuf,
     source: PathBuf,
     remap_root: PathBuf,
-    marker: PathBuf,
     resume_authority: Option<AuthoritySnapshot>,
     worker_mode: String,
 }
@@ -1028,7 +1300,6 @@ fn worker_b_inputs() -> anyhow::Result<WorkerBInputs> {
         checkpoint_dir: PathBuf::from(var(ENV_CHECKPOINT_DIR)?),
         source: PathBuf::from(var(ENV_SOURCE)?),
         remap_root: PathBuf::from(var(ENV_REMAP_ROOT)?),
-        marker: PathBuf::from(var(ENV_MARKER)?),
         resume_authority: std::env::var(ENV_RESUME_AUTHORITY)
             .ok()
             .map(|text| serde_json::from_str(&text))
@@ -1053,6 +1324,24 @@ async fn slice_b_worker_b_child() {
     std::process::exit(code);
 }
 
+/// Child used only to prove the bounded wait kills and reaps a hung process.
+#[test]
+fn slice_b_hang_child() {
+    if std::env::var(ENV_CHILD_HANG).as_deref() == Ok("1") {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+#[test]
+#[should_panic(expected = "exceeded")]
+fn adversarial_06b_child_timeout_kills_and_reaps() {
+    run_child_with_timeout(
+        "slice_b_hang_child",
+        &[(ENV_CHILD_HANG, "1".to_string())],
+        Duration::from_millis(500),
+    );
+}
+
 fn refusal(mut result: Value, outcome: &str, diagnostics: Vec<String>) -> (i32, Value) {
     result["outcome"] = json!(outcome);
     result["effectClass"] = json!("refusal-before-execution");
@@ -1063,8 +1352,147 @@ fn refusal(mut result: Value, outcome: &str, diagnostics: Vec<String>) -> (i32, 
     (3, result)
 }
 
+/// Capabilities the effective authority may invoke. A real process-exec
+/// effect requires apply-capable authority (`Assist`/`Execute`); `Review` and
+/// `Propose` receive none.
+fn permitted_capabilities(level: AuthorityLevel) -> &'static [&'static str] {
+    if level.can_apply() {
+        &[PROTOCOL_BRIDGE_CAPABILITY]
+    } else {
+        &[]
+    }
+}
+
+/// Local policy derived from the accepted authority snapshot: a level that
+/// cannot apply loses the writable scope, not just a label.
+fn restrictions_for(level: AuthorityLevel, authority: &AuthoritySnapshot) -> LocalRestrictions {
+    let mut effective = restrictions();
+    effective.forbidden_paths = authority.forbidden_paths.clone();
+    if !level.can_apply() {
+        effective.writable_scopes.clear();
+    }
+    effective
+}
+
+/// Map the Lite authority level to the SOMA authority profile through the
+/// existing governance-compiler contract (never a hardcoded profile).
+fn authority_profile_for(
+    level: AuthorityLevel,
+    authority: &AuthoritySnapshot,
+) -> anyhow::Result<AuthorityProfile> {
+    let manifest = node_manifest(PROTOCOL_NODE_ID);
+    let local = restrictions_for(level, authority);
+    let snapshot = resolve_effective(&manifest, &local, FIXED_TIME.to_string())?;
+    Ok(map_lite_authority(level, &snapshot, ExecutionClass::Deterministic).authority)
+}
+
+fn make_dir_link(target: &Path, link: &Path) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_err() {
+            let status = Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()?;
+            anyhow::ensure!(status.success(), "cannot create directory junction");
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)?;
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (target, link);
+        anyhow::bail!("directory links are not supported on this platform");
+    }
+    Ok(())
+}
+
+fn remove_dir_link(link: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(link);
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(link);
+    }
+}
+
+fn write_failure_evidence(
+    checkpoint_dir: &Path,
+    handoff: &SliceBHandoff,
+    effect_class: &str,
+    child_starts: usize,
+    adapter_executions: usize,
+    journal_entries: usize,
+    error: &str,
+) -> anyhow::Result<SliceBFailureEvidence> {
+    let mut evidence = SliceBFailureEvidence {
+        schema_version: EVIDENCE_SCHEMA_VERSION.to_string(),
+        handoff_digest: handoff.checkpoint_digest.clone(),
+        effect_class: effect_class.to_string(),
+        child_starts,
+        adapter_executions,
+        journal_entries,
+        error: error.to_string(),
+        recorded_at: now_iso(),
+        evidence_digest: String::new(),
+    };
+    evidence.evidence_digest = evidence.compute_digest()?;
+    atomic_write_json(&checkpoint_dir.join(FAILURE_EVIDENCE_FILE), &evidence)?;
+    Ok(evidence)
+}
+
+fn verify_failure_evidence(
+    checkpoint_dir: &Path,
+    handoff: &SliceBHandoff,
+    detail: &str,
+) -> anyhow::Result<SliceBFailureEvidence> {
+    let mut parts = detail.splitn(3, ':');
+    let class = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("failure detail carries no effect class"))?;
+    let child_starts: usize = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("failure detail carries no child-start count"))?
+        .parse()?;
+    let digest = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("failure detail carries no evidence digest"))?;
+    let path = checkpoint_dir.join(FAILURE_EVIDENCE_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| anyhow::anyhow!("failure evidence missing ({}): {e}", path.display()))?;
+    let evidence: SliceBFailureEvidence = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("failure evidence corrupt: {e}"))?;
+    evidence.verify()?;
+    anyhow::ensure!(
+        evidence.evidence_digest == digest,
+        "failure evidence digest does not match the durable claim"
+    );
+    anyhow::ensure!(
+        evidence.effect_class == class,
+        "failure evidence class does not match the durable claim"
+    );
+    anyhow::ensure!(
+        evidence.child_starts == child_starts,
+        "failure evidence child-start count does not match the durable claim"
+    );
+    anyhow::ensure!(
+        evidence.handoff_digest == handoff.checkpoint_digest,
+        "failure evidence belongs to a different handoff"
+    );
+    Ok(evidence)
+}
+
 async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     let inputs = worker_b_inputs()?;
+    let started_at = now_iso();
+    let protocol_manifest = node_manifest(PROTOCOL_NODE_ID);
     let run_id = format!(
         "worker-b-{}-{}",
         inputs.checkpoint_path.to_string_lossy(),
@@ -1094,9 +1522,19 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "negotiatedEffectClasses": null,
         "coveredCapabilities": null,
         "invocationPermit": null,
+        "declaredAuthorityProfile": null,
+        "effectiveAuthorityProfile": null,
+        "permittedCapabilities": null,
+        "invocationPermitAuthorized": null,
         "resumeAuthority": "equal",
         "protocolCheckpointDigest": null,
         "continuationDigest": null,
+        "afterStateDigest": null,
+        "afterStateImported": false,
+        "afterStateStep2": null,
+        "evidenceBundleDigest": null,
+        "markerPath": null,
+        "priorFailure": null,
         "diagnostics": [],
     });
 
@@ -1235,7 +1673,36 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         }
     }
 
-    // ---- 5. SPEC 007 compatibility for THIS protocol declaration. ----
+    // ---- 5. Authority may only narrow; the narrowed authority is what
+    // governs negotiation and the actual permit. ----
+    let resume_authority = inputs
+        .resume_authority
+        .clone()
+        .unwrap_or_else(|| handoff.portable_state.authority.clone());
+    if let Err(error) =
+        check_authority_narrowing(&handoff.portable_state.authority, &resume_authority)
+    {
+        return Ok(refusal(
+            result,
+            "authority-widened",
+            vec![format!("{error:#}")],
+        ));
+    }
+    result["resumeAuthority"] = json!(if inputs.resume_authority.is_some() {
+        "overridden"
+    } else {
+        "equal"
+    });
+    let recorded_level = handoff.portable_state.authority.authority;
+    let resumed_level = resume_authority.authority;
+    let declared_profile =
+        authority_profile_for(recorded_level, &handoff.portable_state.authority)?;
+    let effective_profile = authority_profile_for(resumed_level, &resume_authority)?;
+    result["declaredAuthorityProfile"] = serde_json::to_value(&declared_profile)?;
+    result["effectiveAuthorityProfile"] = serde_json::to_value(&effective_profile)?;
+
+    // ---- 6. SPEC 007 over B's ACTUAL declaration, the durable pending
+    // requirements, and the DERIVED declared/effective authority pair. ----
     let declaration = protocol_declaration();
     result["protocolHarnessId"] = json!(declaration.harness_id.clone());
     result["protocolRevision"] = json!(declaration.identity.revision.clone());
@@ -1259,14 +1726,12 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         // test-local literal: the negotiation is over what B must actually do.
         "requiredCapabilities": handoff.portable_state.compatibility.required_capabilities.clone(),
     }))?;
-    let authority_profile: AuthorityProfile =
-        serde_json::from_str(r#"{"executionClass":"deterministic","mutation":"explicit"}"#)?;
     let decision = match resolve(&NegotiationInputs {
         id: "continuation-slice-b-resume".to_string(),
         requirements: &requirements,
         capabilities: &declaration.capabilities,
-        authority_declared: &authority_profile,
-        authority_effective: &authority_profile,
+        authority_declared: &declared_profile,
+        authority_effective: &effective_profile,
         evaluated_at: FIXED_TIME.to_string(),
         substitutions: Vec::new(),
     }) {
@@ -1279,6 +1744,24 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
             ));
         }
     };
+    if decision.authority.declared != declared_profile
+        || decision.authority.effective != effective_profile
+    {
+        return Ok(refusal(
+            result,
+            "authority-profile-diverged",
+            vec!["SPEC 007 did not bind the derived declared/effective authority pair".to_string()],
+        ));
+    }
+    for required in &requirements.required_capabilities {
+        if !decision.capabilities_covered.contains(required) {
+            return Ok(refusal(
+                result,
+                "incompatible-harness",
+                vec![format!("required effect class {required:?} is not covered")],
+            ));
+        }
+    }
     result["compatibility"] = json!({
         "id": decision.id,
         "status": format!("{:?}", decision.status),
@@ -1289,7 +1772,7 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     // permit is the separate capability the runner authorizes. Never conflate
     // "the adapter can perform process-exec" with "this call is permitted".
     result["negotiatedEffectClasses"] = json!(declaration.capabilities.effect_classes.clone());
-    result["coveredCapabilities"] = json!(decision.capabilities_covered);
+    result["coveredCapabilities"] = json!(decision.capabilities_covered.clone());
     result["invocationPermit"] = json!(PROTOCOL_BRIDGE_CAPABILITY);
     if decision.status != CompatDecisionStatus::Compatible {
         let codes: Vec<String> = decision
@@ -1300,28 +1783,24 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         return Ok(refusal(result, "incompatible-harness", codes));
     }
 
-    // ---- 6. Authority may only narrow. ----
-    let resume_authority = inputs
-        .resume_authority
-        .clone()
-        .unwrap_or_else(|| handoff.portable_state.authority.clone());
-    if let Err(error) =
-        check_authority_narrowing(&handoff.portable_state.authority, &resume_authority)
-    {
-        return Ok(refusal(
-            result,
-            "authority-widened",
-            vec![format!("{error:#}")],
-        ));
+    // ---- 7. The ACTUAL permit is derived from the effective authority. A
+    // downgrade that cannot apply must not receive a process-exec permit. ----
+    let granted = permitted_capabilities(resumed_level);
+    let derived_permit = common::permit_for(&[PROTOCOL_NODE_ID], granted);
+    let permit_authorization =
+        derived_permit.ensure_request(&protocol_manifest, PROTOCOL_BRIDGE_CAPABILITY);
+    result["permittedCapabilities"] = json!(granted);
+    result["invocationPermitAuthorized"] = json!(permit_authorization.is_ok());
+    if let Err(diagnostics) = permit_authorization {
+        let codes: Vec<String> = diagnostics
+            .iter()
+            .map(|d| format!("{} {}", d.code, d.message))
+            .collect();
+        return Ok(refusal(result, "authority-insufficient-for-effect", codes));
     }
-    result["resumeAuthority"] = json!(if inputs.resume_authority.is_some() {
-        "overridden"
-    } else {
-        "equal"
-    });
 
-    // ---- 7. Remap authorization is resolved (nothing created) BEFORE the
-    // durable claim, so an unapproved remap consumes no execution right. ----
+    // ---- 8. Remap authorization: symlink-safe resolve, then create and
+    // revalidate BEFORE the claim so a remap refusal consumes no claim. ----
     let resolved_remap = match resolve_within_allowed(
         &inputs.remap_root,
         &handoff.workspace_remap.allowed_root_prefix,
@@ -1335,21 +1814,75 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
             ));
         }
     };
+    // Deterministic swap hook for the adversarial check/use test: the
+    // resolved path is replaced by a link to an unapproved location before
+    // it is created. Creation must refuse it.
+    if std::env::var(ENV_SWAP_REMAP).as_deref() == Ok("1") {
+        let target = PathBuf::from(std::env::var(ENV_SWAP_TARGET)?);
+        let _ = std::fs::remove_dir_all(&resolved_remap);
+        if let Err(error) = make_dir_link(&target, &resolved_remap) {
+            return Ok(refusal(
+                result,
+                "workspace-remap-unapproved",
+                vec![format!("swap hook could not create the link: {error:#}")],
+            ));
+        }
+    }
+    let remap_root = match create_and_validate_remap_root(
+        &resolved_remap,
+        &handoff.workspace_remap.allowed_root_prefix,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            return Ok(refusal(
+                result,
+                "workspace-remap-unapproved",
+                vec![format!("{error:#}")],
+            ));
+        }
+    };
 
-    // ---- 8. Durable claim BEFORE any adapter effect. ----
-    let key = claim_key(&handoff.checkpoint_digest, STEP2);
+    // ---- 9. Durable claim BEFORE any adapter effect. ----
+    let key = claim_key(&handoff.checkpoint_digest, STEP2)?;
     match try_claim(&inputs.source, &key, &run_id)? {
         ClaimOutcome::AlreadyComplete => {
-            result["outcome"] = json!("already-complete");
-            result["stepClaim"] = json!("already-complete");
-            result["effectClass"] = json!("durable-completed");
-            result["effectOutcomeUncertain"] = json!(false);
-            result["adapterExecutions"] = json!(0);
-            result["childExecutions"] = json!(0);
-            result["workspaceCreated"] = json!(false);
             let terminal = claim_entry(&inputs.source, &key)?.and_then(|entry| entry.proposal_id);
-            result["terminalEvidence"] = json!(terminal);
-            return Ok((0, result));
+            let verified = match &terminal {
+                Some(terminal) => {
+                    verify_terminal_evidence(&inputs.checkpoint_dir, &handoff, terminal)
+                }
+                None => Err(anyhow::anyhow!(
+                    "completed claim carries no terminal outcome"
+                )),
+            };
+            match verified {
+                Ok(bundle) => {
+                    result["outcome"] = json!("already-complete");
+                    result["stepClaim"] = json!("already-complete");
+                    result["effectClass"] = json!("durable-completed");
+                    result["effectOutcomeUncertain"] = json!(false);
+                    result["adapterExecutions"] = json!(0);
+                    result["childExecutions"] = json!(0);
+                    result["workspaceCreated"] = json!(false);
+                    result["afterStateImported"] = json!(true);
+                    result["afterStateStep2"] = json!("completed");
+                    result["afterStateDigest"] = json!(bundle.after_state_digest);
+                    result["evidenceBundleDigest"] = json!(bundle.bundle_digest);
+                    result["terminalEvidence"] = json!(terminal);
+                    return Ok((0, result));
+                }
+                Err(error) => {
+                    result["outcome"] = json!("terminal-evidence-uncertain");
+                    result["stepClaim"] = json!("already-complete");
+                    result["effectClass"] = json!("effect-outcome-uncertain");
+                    result["effectOutcomeUncertain"] = json!(true);
+                    result["adapterExecutions"] = json!(0);
+                    result["childExecutions"] = json!(0);
+                    result["terminalEvidence"] = json!(terminal);
+                    result["diagnostics"] = json!([format!("{error:#}")]);
+                    return Ok((3, result));
+                }
+            }
         }
         ClaimOutcome::InProgress => {
             result["outcome"] = json!("in-progress");
@@ -1366,12 +1899,33 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
             return Ok((3, result));
         }
         ClaimOutcome::FailedPreviously(detail) => {
-            result["outcome"] = json!("failed-previously");
-            result["stepClaim"] = json!("failed-previously");
-            result["effectClass"] = json!("effect-outcome-uncertain");
-            result["effectOutcomeUncertain"] = json!(true);
-            result["diagnostics"] = json!([format!("prior attempt recorded failure: {detail}")]);
-            return Ok((3, result));
+            match verify_failure_evidence(&inputs.checkpoint_dir, &handoff, &detail) {
+                Ok(evidence) => {
+                    let uncertain = evidence.effect_class != "refusal-before-execution";
+                    result["outcome"] = json!("failed-previously");
+                    result["stepClaim"] = json!("failed-previously");
+                    result["effectClass"] = json!(if uncertain {
+                        "effect-outcome-uncertain"
+                    } else {
+                        "refusal-before-execution"
+                    });
+                    result["effectOutcomeUncertain"] = json!(uncertain);
+                    result["adapterExecutions"] = json!(0);
+                    result["childExecutions"] = json!(0);
+                    result["priorFailure"] = serde_json::to_value(&evidence)?;
+                    return Ok((3, result));
+                }
+                Err(error) => {
+                    result["outcome"] = json!("outcome-uncertain");
+                    result["stepClaim"] = json!("failed-previously");
+                    result["effectClass"] = json!("effect-outcome-uncertain");
+                    result["effectOutcomeUncertain"] = json!(true);
+                    result["diagnostics"] = json!([format!(
+                        "prior failure evidence is not verifiable: {error:#}"
+                    )]);
+                    return Ok((3, result));
+                }
+            }
         }
         ClaimOutcome::Claimed => {
             result["stepClaim"] = json!("claimed");
@@ -1387,8 +1941,8 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         std::process::exit(44);
     }
 
-    // ---- 9. Recreate the authorized workspace environment. ----
-    std::fs::create_dir_all(&resolved_remap)?;
+    // ---- 10. Recreate the authorized workspace environment at the
+    // symlink-safe, revalidated remap root. ----
     let manifest_b = WorkspaceManifestV1 {
         schema_version: WORKSPACE_SCHEMA_VERSION.to_string(),
         workspace_id: handoff.workspace_remap.workspace_id.clone(),
@@ -1405,10 +1959,34 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     }
     .sealed();
     let adapter = GitWorktreeWorkspace {
-        parent_dir: resolved_remap.clone(),
+        parent_dir: remap_root.clone(),
         source_repo: inputs.source.clone(),
     };
-    let acquired = WorkspaceAdapter::acquire(&adapter, &manifest_b)?;
+    let acquired = match WorkspaceAdapter::acquire(&adapter, &manifest_b) {
+        Ok(acquired) => acquired,
+        Err(error) => {
+            let failure = write_failure_evidence(
+                &inputs.checkpoint_dir,
+                &handoff,
+                "refusal-before-execution",
+                0,
+                0,
+                0,
+                &format!("workspace acquisition failed: {error:#}"),
+            )?;
+            record_failed(
+                &inputs.source,
+                &key,
+                &run_id,
+                &format!("refusal-before-execution:0:{}", failure.evidence_digest),
+            )?;
+            result["outcome"] = json!("workspace-acquisition-failed");
+            result["effectClass"] = json!("refusal-before-execution");
+            result["effectOutcomeUncertain"] = json!(false);
+            result["priorFailure"] = serde_json::to_value(&failure)?;
+            return Ok((3, result));
+        }
+    };
     anyhow::ensure!(
         acquired.revision == handoff.workspace_remap.allowed_head_revision,
         "resumed workspace revision {} != pinned {}",
@@ -1418,8 +1996,10 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     acquired.ensure_writable()?;
     WorkspaceAdapter::validate(&adapter, &acquired)?;
     let worktree_root = acquired.root.clone();
+    let allowed_root_canonical =
+        std::fs::canonicalize(&handoff.workspace_remap.allowed_root_prefix)?;
     match std::fs::canonicalize(&worktree_root) {
-        Ok(canonical) if continuation::path_within(&canonical, &resolved_remap) => {}
+        Ok(canonical) if continuation::path_within(&canonical, &allowed_root_canonical) => {}
         _ => {
             let _ = git(
                 &inputs.source,
@@ -1430,11 +2010,26 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
                     &worktree_root.to_string_lossy(),
                 ],
             );
-            return Ok(refusal(
-                result,
-                "workspace-remap-escape",
-                vec!["created workspace escapes the approved root; it was removed".to_string()],
-            ));
+            let failure = write_failure_evidence(
+                &inputs.checkpoint_dir,
+                &handoff,
+                "refusal-before-execution",
+                0,
+                0,
+                0,
+                "acquired workspace escaped the approved root and was removed",
+            )?;
+            record_failed(
+                &inputs.source,
+                &key,
+                &run_id,
+                &format!("refusal-before-execution:0:{}", failure.evidence_digest),
+            )?;
+            result["outcome"] = json!("workspace-remap-escape");
+            result["effectClass"] = json!("refusal-before-execution");
+            result["effectOutcomeUncertain"] = json!(false);
+            result["priorFailure"] = serde_json::to_value(&failure)?;
+            return Ok((3, result));
         }
     }
     result["workspaceCreated"] = json!(true);
@@ -1452,37 +2047,39 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         ));
     }
 
-    // ---- 11. Execute the pending step through the REAL protocol adapter. ----
+    // ---- 12. Execute the pending step through the REAL protocol adapter
+    // using the authority-derived permit and narrowed local policy. ----
     let protocol_harness = ProtocolBridgeHarness::new();
-    let node_manifest = node_manifest(PROTOCOL_NODE_ID);
-    let local_restrictions = restrictions();
+    let local_restrictions = restrictions_for(resumed_level, &resume_authority);
     let mut registry = CapabilityRegistry::new();
     registry.declare(
         PROTOCOL_BRIDGE_CAPABILITY,
         protocol_bridge_capability(config(), worktree_root.clone()),
     );
-    let mut runner = NodeRunner::new(
-        registry,
-        common::permit_for(&[PROTOCOL_NODE_ID], &[PROTOCOL_BRIDGE_CAPABILITY]),
-    );
+    let mut runner = NodeRunner::new(registry, derived_permit);
+    let protocol_exe = std::env::var(ENV_PROTOCOL_EXE).unwrap_or_else(|_| worker_exe());
     let pending_step = HarnessStep {
         step_id: STEP2.to_string(),
         capability: PROTOCOL_BRIDGE_CAPABILITY.to_string(),
         args: json!({
-            "exe": worker_exe(),
+            "exe": protocol_exe,
             "argv": [],
             "input": {
                 "mode": inputs.worker_mode.clone(),
                 "payload": artifact_digest.clone(),
-                "marker": inputs.marker.to_string_lossy(),
             }
         }),
     };
-    let marker_before = marker_lines(&inputs.marker);
+    // The marker channel is rooted in the governed workspace: the worker
+    // writes a fixed file name only if the control file is present there.
+    enable_marker(&worktree_root);
+    let marker_path = workspace_marker(&worktree_root);
+    result["markerPath"] = json!(marker_path.to_string_lossy());
+    let marker_before = marker_lines(&marker_path);
     let (run_result, adapter_executions) = {
         let mut dispatch = HarnessDispatch::new(
             &protocol_harness,
-            &node_manifest,
+            &protocol_manifest,
             &local_restrictions,
             vec![],
             &mut runner,
@@ -1490,13 +2087,37 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         let outcome = protocol_harness.run(pending_step, &mut dispatch).await;
         (outcome, dispatch.calls())
     };
-    let child_executions = marker_lines(&inputs.marker).saturating_sub(marker_before);
+    let child_executions = marker_lines(&marker_path).saturating_sub(marker_before);
     result["adapterExecutions"] = json!(adapter_executions);
     result["childExecutions"] = json!(child_executions);
     let outcome = match run_result {
         Ok(outcome) => outcome,
         Err(error) => {
-            record_failed(&inputs.source, &key, &run_id, "adapter-error")?;
+            let effect_class = if child_executions > 0 {
+                "post-start-uncertain"
+            } else {
+                "refusal-before-execution"
+            };
+            let error_text = format!("{error:#}");
+            let journal_entries = runner.journal().len();
+            let failure = write_failure_evidence(
+                &inputs.checkpoint_dir,
+                &handoff,
+                effect_class,
+                child_executions,
+                adapter_executions,
+                journal_entries,
+                &error_text,
+            )?;
+            record_failed(
+                &inputs.source,
+                &key,
+                &run_id,
+                &format!(
+                    "{effect_class}:{child_executions}:{}",
+                    failure.evidence_digest
+                ),
+            )?;
             result["outcome"] = json!("adapter-failed");
             // Only a started child can have produced an uncertain effect. An
             // empty journal alone proves nothing; the marker does.
@@ -1506,7 +2127,8 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
                 "refusal-before-execution"
             });
             result["effectOutcomeUncertain"] = json!(child_executions > 0);
-            result["diagnostics"] = json!([format!("{error:#}")]);
+            result["priorFailure"] = serde_json::to_value(&failure)?;
+            result["diagnostics"] = json!([error_text]);
             let terminal = claim_entry(&inputs.source, &key)?.and_then(|entry| entry.proposal_id);
             result["terminalEvidence"] = json!(terminal);
             return Ok((3, result));
@@ -1559,18 +2181,90 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     anyhow::ensure!(continuation.harness_id == PROTOCOL_HARNESS_ID);
     anyhow::ensure!(continuation.harness_revision == PROTOCOL_REVISION);
     anyhow::ensure!(continuation.portable_state_digest == digest);
-    result["protocolCheckpointDigest"] = json!(protocol_checkpoint.content_digest);
-    result["continuationDigest"] = json!(continuation.portable_state_digest);
+    result["protocolCheckpointDigest"] = json!(protocol_checkpoint.content_digest.clone());
+    result["continuationDigest"] = json!(continuation.portable_state_digest.clone());
 
-    // ---- 14. Durable completion. ----
-    record_completed(
-        &inputs.source,
-        &key,
-        &run_id,
-        &outcome.evidence_entry_digest,
-    )?;
+    // ---- 14. Persist B's actual evidence and after-state, then bind the
+    // durable terminal claim to the evidence-bundle digest. Crash-safe order:
+    // evidence, after-state, bundle, claim. A crash in between leaves an
+    // in-progress (uncertain) claim, never a false success.
+    let mut artifacts = Vec::new();
+    for (kind, relative, value) in [
+        (
+            "harness-outcome",
+            OUTCOME_EVIDENCE_FILE,
+            serde_json::to_value(&outcome)?,
+        ),
+        (
+            "journal-entry",
+            JOURNAL_EVIDENCE_FILE,
+            serde_json::to_value(&journal_entry)?,
+        ),
+        (
+            "protocol-checkpoint",
+            PROTOCOL_CHECKPOINT_EVIDENCE_FILE,
+            serde_json::to_value(&protocol_checkpoint)?,
+        ),
+        (
+            "continuation",
+            CONTINUATION_EVIDENCE_FILE,
+            serde_json::to_value(&continuation)?,
+        ),
+    ] {
+        let digest = write_evidence_document(&inputs.checkpoint_dir, relative, &value)?;
+        artifacts.push(EvidenceArtifact {
+            kind: kind.to_string(),
+            path: relative.to_string(),
+            digest,
+        });
+    }
+    let outcome_digest = artifacts
+        .iter()
+        .find(|artifact| artifact.kind == "harness-outcome")
+        .map(|artifact| artifact.digest.clone())
+        .ok_or_else(|| anyhow::anyhow!("persisted outcome evidence is missing"))?;
+    let after = build_after_state(
+        &handoff.portable_state,
+        &outcome_digest,
+        &artifacts,
+        &started_at,
+    );
+    let after_digest = portable_state::state_digest(&after)?;
+    anyhow::ensure!(
+        after_digest != handoff.portable_state_digest,
+        "after-state must differ from the pending handoff state"
+    );
+    portable_state::export_portable_state(&after, &inputs.checkpoint_dir.join(AFTER_STATE_FILE))?;
+    // Re-import the persisted bytes: only the durable document is trusted.
+    let persisted_after = portable_state::from_json(&std::fs::read_to_string(
+        inputs.checkpoint_dir.join(AFTER_STATE_FILE),
+    )?)?;
+    anyhow::ensure!(
+        portable_state::state_digest(&persisted_after)? == after_digest,
+        "persisted after-state does not import to the computed digest"
+    );
+    let mut bundle = SliceBEvidenceBundle {
+        schema_version: EVIDENCE_SCHEMA_VERSION.to_string(),
+        handoff_digest: handoff.checkpoint_digest.clone(),
+        after_state_path: AFTER_STATE_FILE.to_string(),
+        after_state_digest: after_digest.clone(),
+        artifacts: artifacts.clone(),
+        bundle_digest: String::new(),
+    };
+    bundle.bundle_digest = bundle.compute_digest()?;
+    bundle.verify()?;
+    atomic_write_json(&inputs.checkpoint_dir.join(EVIDENCE_BUNDLE_FILE), &bundle)?;
+    if std::env::var(ENV_CRASH_AFTER_EVIDENCE).as_deref() == Ok("1") {
+        // Evidence exists but the terminal claim does not: re-entry must see
+        // an uncertain in-progress state and refuse to re-execute.
+        std::process::exit(45);
+    }
+    record_completed(&inputs.source, &key, &run_id, &bundle.bundle_digest)?;
     let terminal = claim_entry(&inputs.source, &key)?.and_then(|entry| entry.proposal_id);
     result["terminalEvidence"] = json!(terminal);
+    result["afterStateDigest"] = json!(after_digest);
+    result["afterStateStep2"] = json!("completed");
+    result["evidenceBundleDigest"] = json!(bundle.bundle_digest);
     result["outcome"] = json!("completed");
     result["effectClass"] = json!("durable-completed");
     result["effectOutcomeUncertain"] = json!(false);
@@ -1615,16 +2309,39 @@ impl Sandbox {
     fn result_b_second(&self) -> PathBuf {
         self.root().join("worker_b_result_second.json")
     }
-    fn marker(&self) -> PathBuf {
-        self.root().join("protocol_effects.log")
-    }
+}
+
+/// Deterministic workspace B location (the adapter derives it from the
+/// workspace id), and the marker file inside it.
+fn remap_workspace_root(sandbox: &Sandbox) -> PathBuf {
+    sandbox.workspaces_b().join(WORK_ID).join("worktree")
+}
+
+fn remap_marker(sandbox: &Sandbox) -> PathBuf {
+    workspace_marker(&remap_workspace_root(sandbox))
 }
 
 fn current_test_exe() -> PathBuf {
     std::env::current_exe().expect("current test executable")
 }
 
-fn run_child(test_name: &str, envs: &[(&str, String)]) -> Output {
+const DEFAULT_CHILD_TIMEOUT: Duration = Duration::from_secs(120);
+const CHILD_POLL: Duration = Duration::from_millis(10);
+
+/// Run a child with NO unbounded output capture and a bounded lifetime.
+///
+/// The child's durable result file is authoritative, so stdout/stderr are
+/// discarded instead of buffered into memory. The wait is bounded; on timeout
+/// the child is killed and reaped before the test fails.
+fn run_child(test_name: &str, envs: &[(&str, String)]) -> ExitStatus {
+    run_child_with_timeout(test_name, envs, DEFAULT_CHILD_TIMEOUT)
+}
+
+fn run_child_with_timeout(
+    test_name: &str,
+    envs: &[(&str, String)],
+    timeout: Duration,
+) -> ExitStatus {
     let mut command = Command::new(current_test_exe());
     command
         .arg("--exact")
@@ -1646,10 +2363,23 @@ fn run_child(test_name: &str, envs: &[(&str, String)]) -> Output {
     }
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("spawn continuation child")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().expect("spawn continuation child");
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().expect("wait continuation child") {
+            Some(status) => return status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let status = child.wait().expect("reap timed-out continuation child");
+                panic!(
+                    "continuation child {test_name} exceeded {timeout:?}; killed and reaped ({status})"
+                );
+            }
+            None => std::thread::sleep(CHILD_POLL),
+        }
+    }
 }
 
 fn run_worker_a(sandbox: &Sandbox) -> Value {
@@ -1673,11 +2403,10 @@ fn run_worker_a(sandbox: &Sandbox) -> Value {
         ],
     );
     assert_eq!(
-        output.status.code(),
+        output.code(),
         Some(0),
-        "worker A failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "worker A failed; result: {}",
+        read_json(&sandbox.result_a())
     );
     read_json(&sandbox.result_a())
 }
@@ -1711,11 +2440,10 @@ fn run_worker_b_to(
             sandbox.workspaces_b().to_string_lossy().into_owned(),
         ),
         (ENV_RESULT, result_path.to_string_lossy().into_owned()),
-        (ENV_MARKER, sandbox.marker().to_string_lossy().into_owned()),
     ];
     envs.extend(extra_env.iter().cloned());
-    let output = run_child("slice_b_worker_b_child", &envs);
-    let code = output.status.code().unwrap_or(-1);
+    let status = run_child("slice_b_worker_b_child", &envs);
+    let code = status.code().unwrap_or(-1);
     let value = read_json(result_path);
     (code, value)
 }
@@ -1747,7 +2475,7 @@ fn completed_continuation() -> (Sandbox, Value, Value) {
 }
 
 fn claim_key_for(handoff: &SliceBHandoff) -> String {
-    claim_key(&handoff.checkpoint_digest, STEP2)
+    claim_key(&handoff.checkpoint_digest, STEP2).expect("full SHA-256 checkpoint digest")
 }
 
 // ---------------------------------------------------------------------------
@@ -1769,6 +2497,15 @@ fn cross_process_continuation_native_to_protocol() {
     );
     let handoff = parse_handoff(&sandbox.checkpoint_path());
     handoff.verify().expect("handoff verifies from disk");
+    assert!(
+        handoff.portable_state.repository.local_path.is_none(),
+        "the portable handoff must not point at A's deleted worktree"
+    );
+    let handoff_text = std::fs::read_to_string(sandbox.checkpoint_path()).expect("handoff text");
+    assert!(
+        !handoff_text.contains(a_root.to_string_lossy().as_ref()),
+        "the handoff must not contain A's removed physical workspace path"
+    );
     let handoff_bytes = std::fs::read(sandbox.checkpoint_path()).expect("handoff bytes");
 
     let (code, b) = run_worker_b(&sandbox, &[]);
@@ -1827,6 +2564,45 @@ fn cross_process_continuation_native_to_protocol() {
             .is_some_and(|terminal| terminal.starts_with("outcome:completed:")),
         "durable completion is recorded"
     );
+    assert_eq!(b["afterStateStep2"], "completed");
+    assert!(b["afterStateDigest"].is_string());
+    assert!(b["evidenceBundleDigest"].is_string());
+
+    // The persisted after-state imports in this (fresh) process and shows the
+    // pending step completed, with B's provenance and evidence references.
+    let after_text = std::fs::read_to_string(sandbox.checkpoint_dir().join(AFTER_STATE_FILE))
+        .expect("after-state persisted");
+    let after = portable_state::from_json(&after_text).expect("after-state imports");
+    let after_digest = portable_state::state_digest(&after).expect("after-state digest");
+    assert_ne!(
+        after_digest, handoff.portable_state_digest,
+        "the after-state is distinct from the pending handoff state"
+    );
+    assert_eq!(b["afterStateDigest"], json!(after_digest.clone()));
+    assert_eq!(after.repository.local_path, None);
+    for step in [STEP1, STEP2] {
+        assert!(
+            after
+                .steps
+                .iter()
+                .any(|s| s.step_id == step && s.status == WorkStepStatus::Completed),
+            "{step} must be completed in the after-state"
+        );
+    }
+    assert!(
+        after
+            .execution_history
+            .iter()
+            .any(|e| e.harness.as_deref() == Some(PROTOCOL_HARNESS_ID)),
+        "B execution provenance is recorded"
+    );
+    assert_eq!(after.validation_results.len(), 1);
+    assert!(after.validation_results[0].passed);
+    assert!(
+        after.artifact_refs.len() >= 6,
+        "A's artifacts plus B's persisted evidence refs: {}",
+        after.artifact_refs.len()
+    );
 
     let b_root = PathBuf::from(b["workspaceRoot"].as_str().expect("B root"));
     assert!(b_root.is_dir(), "recreated workspace exists");
@@ -1854,7 +2630,7 @@ fn cross_process_continuation_native_to_protocol() {
     );
 
     // Second invocation against the same durable handoff.
-    let marker_before = marker_lines(&sandbox.marker());
+    let marker_before = marker_lines(&remap_marker(&sandbox));
     assert_eq!(marker_before, 1, "one protocol child ran in the first B");
     let (code2, b2) = run_worker_b_to(&sandbox, &[], &sandbox.result_b_second());
     assert_eq!(code2, 0, "second worker B: {b2}");
@@ -1864,7 +2640,13 @@ fn cross_process_continuation_native_to_protocol() {
     assert_eq!(b2["childExecutions"], 0);
     assert_eq!(b2["workspaceCreated"], false);
     assert_eq!(
-        marker_lines(&sandbox.marker()),
+        b2["afterStateImported"], true,
+        "a fresh process re-imports the durable after-state"
+    );
+    assert_eq!(b2["afterStateStep2"], "completed");
+    assert_eq!(b2["evidenceBundleDigest"], b["evidenceBundleDigest"]);
+    assert_eq!(
+        marker_lines(&remap_marker(&sandbox)),
         marker_before,
         "no repeated protocol effect"
     );
@@ -1895,18 +2677,13 @@ struct AdapterCaseResult {
     child_starts: usize,
 }
 
-async fn run_protocol_case(
+async fn run_protocol_case_in(
+    root: &Path,
     mode: &str,
     capability: &str,
     exe: Option<String>,
-    marker: &Path,
 ) -> AdapterCaseResult {
-    let root = tempfile::tempdir().expect("tempdir");
-    let mut runner = runner_for(
-        config(),
-        root.path().to_path_buf(),
-        &[PROTOCOL_BRIDGE_CAPABILITY],
-    );
+    let mut runner = runner_for(config(), root.to_path_buf(), &[PROTOCOL_BRIDGE_CAPABILITY]);
     let harness = ProtocolBridgeHarness::new();
     let manifest = manifest();
     let restrictions = restrictions();
@@ -1916,7 +2693,7 @@ async fn run_protocol_case(
         args: json!({
             "exe": exe.unwrap_or_else(worker_exe),
             "argv": [],
-            "input": {"mode": mode, "marker": marker.to_string_lossy()},
+            "input": {"mode": mode},
         }),
     };
     let mut dispatch = dispatch(&harness, &manifest, &restrictions, &mut runner);
@@ -1927,14 +2704,20 @@ async fn run_protocol_case(
         error: result.err().map(|error| format!("{error:#}")),
         calls,
         journal_entries: runner.journal().len(),
-        child_starts: marker_lines(marker),
+        child_starts: marker_lines(&workspace_marker(root)),
     }
+}
+
+/// One adapter case in a fresh, marker-enabled governed workspace.
+async fn run_protocol_case(mode: &str, capability: &str, exe: Option<String>) -> AdapterCaseResult {
+    let root = tempfile::tempdir().expect("tempdir");
+    enable_marker(root.path());
+    run_protocol_case_in(root.path(), mode, capability, exe).await
 }
 
 #[tokio::test]
 async fn adversarial_01_unsupported_capability_refuses_before_execution() {
-    let (_marker_dir, marker) = fresh_marker();
-    let case = run_protocol_case("echo", "harness.native.inspect", None, &marker).await;
+    let case = run_protocol_case("echo", "harness.native.inspect", None).await;
     let error = case.error.expect("must refuse");
     assert!(error.contains("outside its declaration"), "{error}");
     assert_eq!(case.calls, 0, "no governed call may be issued");
@@ -1944,12 +2727,11 @@ async fn adversarial_01_unsupported_capability_refuses_before_execution() {
 
 #[tokio::test]
 async fn adversarial_02_wrong_executable_refuses_before_execution() {
-    let (_marker_dir, marker) = fresh_marker();
     let other = std::env::current_exe()
         .expect("test exe")
         .to_string_lossy()
         .into_owned();
-    let case = run_protocol_case("echo", PROTOCOL_BRIDGE_CAPABILITY, Some(other), &marker).await;
+    let case = run_protocol_case("echo", PROTOCOL_BRIDGE_CAPABILITY, Some(other)).await;
     let error = case.error.expect("must refuse");
     assert!(error.contains("not allowlisted"), "{error}");
     assert_eq!(case.calls, 1, "the governed call was attempted");
@@ -1959,8 +2741,7 @@ async fn adversarial_02_wrong_executable_refuses_before_execution() {
 
 #[tokio::test]
 async fn adversarial_03_malformed_response_is_rejected_after_child_execution() {
-    let (_marker_dir, marker) = fresh_marker();
-    let case = run_protocol_case("malformed", PROTOCOL_BRIDGE_CAPABILITY, None, &marker).await;
+    let case = run_protocol_case("malformed", PROTOCOL_BRIDGE_CAPABILITY, None).await;
     let error = case.error.expect("must refuse");
     assert!(
         error.contains("protocol response") || error.contains("response"),
@@ -1979,8 +2760,7 @@ async fn adversarial_03_malformed_response_is_rejected_after_child_execution() {
 
 #[tokio::test]
 async fn adversarial_04_wrong_request_identity_is_rejected() {
-    let (_marker_dir, marker) = fresh_marker();
-    let case = run_protocol_case("wrong-id", PROTOCOL_BRIDGE_CAPABILITY, None, &marker).await;
+    let case = run_protocol_case("wrong-id", PROTOCOL_BRIDGE_CAPABILITY, None).await;
     let error = case.error.expect("must refuse");
     assert!(error.contains("requestId"), "{error}");
     assert_eq!(case.calls, 1);
@@ -1990,14 +2770,7 @@ async fn adversarial_04_wrong_request_identity_is_rejected() {
 
 #[tokio::test]
 async fn adversarial_05_wrong_correlation_identity_is_rejected() {
-    let (_marker_dir, marker) = fresh_marker();
-    let case = run_protocol_case(
-        "wrong-correlation",
-        PROTOCOL_BRIDGE_CAPABILITY,
-        None,
-        &marker,
-    )
-    .await;
+    let case = run_protocol_case("wrong-correlation", PROTOCOL_BRIDGE_CAPABILITY, None).await;
     let error = case.error.expect("must refuse");
     assert!(error.contains("correlationId"), "{error}");
     assert_eq!(case.calls, 1);
@@ -2007,8 +2780,7 @@ async fn adversarial_05_wrong_correlation_identity_is_rejected() {
 
 #[tokio::test]
 async fn adversarial_06_wrong_step_identity_is_rejected() {
-    let (_marker_dir, marker) = fresh_marker();
-    let case = run_protocol_case("wrong-step", PROTOCOL_BRIDGE_CAPABILITY, None, &marker).await;
+    let case = run_protocol_case("wrong-step", PROTOCOL_BRIDGE_CAPABILITY, None).await;
     let error = case.error.expect("must refuse");
     assert!(error.contains("stepId"), "{error}");
     assert_eq!(case.calls, 1);
@@ -2018,8 +2790,7 @@ async fn adversarial_06_wrong_step_identity_is_rejected() {
 
 #[tokio::test]
 async fn adversarial_07_wrong_harness_revision_is_rejected() {
-    let (_marker_dir, marker) = fresh_marker();
-    let case = run_protocol_case("wrong-revision", PROTOCOL_BRIDGE_CAPABILITY, None, &marker).await;
+    let case = run_protocol_case("wrong-revision", PROTOCOL_BRIDGE_CAPABILITY, None).await;
     let error = case.error.expect("must refuse");
     assert!(error.contains("harnessRevision"), "{error}");
     assert_eq!(case.calls, 1);
@@ -2047,7 +2818,7 @@ fn adversarial_08_unauthorized_workspace_remap_refuses() {
     assert_eq!(b["outcome"], "workspace-remap-unapproved", "{b}");
     assert_eq!(b["workspaceCreated"], false);
     assert_eq!(b["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
     assert_eq!(
         std::fs::read_dir(outside.path())
             .map(|entries| entries.count())
@@ -2094,7 +2865,7 @@ fn adversarial_09_stale_checkpoint_refuses() {
     assert_eq!(b["outcome"], "stale-repository-revision", "{b}");
     assert_eq!(b["workspaceCreated"], false);
     assert_eq!(b["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
     assert!(
         claim_entry(&sandbox.source(), &claim_key_for(&handoff))
             .expect("registry readable")
@@ -2121,7 +2892,7 @@ fn adversarial_09b_forged_native_checkpoint_revision_refuses() {
     assert_eq!(code, 3, "{b}");
     assert_eq!(b["outcome"], "corrupted-checkpoint", "{b}");
     assert_eq!(b["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
 }
 
 #[test]
@@ -2135,7 +2906,7 @@ fn adversarial_09c_missing_checkpoint_refuses_before_any_effect() {
     assert_eq!(code, 3, "{b}");
     assert_eq!(b["outcome"], "missing-checkpoint", "{b}");
     assert_eq!(b["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
 }
 
 #[test]
@@ -2151,7 +2922,7 @@ fn adversarial_09d_corrupted_checkpoint_refuses_before_any_effect() {
     assert_eq!(code, 3, "{b}");
     assert_eq!(b["outcome"], "corrupted-checkpoint", "{b}");
     assert_eq!(b["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
 }
 
 #[test]
@@ -2168,7 +2939,7 @@ fn adversarial_09e_missing_artifact_refuses_before_claim() {
     assert_eq!(code, 3, "{b}");
     assert_eq!(b["outcome"], "artifact-mismatch", "{b}");
     assert_eq!(b["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
     assert!(
         claim_entry(&sandbox.source(), &claim_key_for(&handoff))
             .expect("registry readable")
@@ -2196,7 +2967,7 @@ fn adversarial_10_authority_widening_refuses() {
     assert_eq!(b["outcome"], "authority-widened", "{b}");
     assert_eq!(b["workspaceCreated"], false);
     assert_eq!(b["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
     assert!(
         claim_entry(&sandbox.source(), &claim_key_for(&handoff))
             .expect("registry readable")
@@ -2222,7 +2993,7 @@ fn adversarial_11_duplicate_durable_claim_refuses() {
     assert_eq!(second["adapterExecutions"], 0);
     assert_eq!(second["childExecutions"], 0);
     assert_eq!(second["workspaceCreated"], false);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
     assert!(
         !sandbox
             .workspaces_b()
@@ -2271,7 +3042,7 @@ fn adversarial_12_replayed_idempotency_identity_observes_completion() {
     entry.state = ProposalState::Reserved;
     continuation::save_registry(&sandbox.source(), &registry).expect("registry saved");
 
-    let marker_before = marker_lines(&sandbox.marker());
+    let marker_before = marker_lines(&remap_marker(&sandbox));
     let (code, replay) = run_worker_b_to(&sandbox, &[], &sandbox.result_b_second());
     assert_eq!(code, 0, "{replay}");
     assert_eq!(replay["outcome"], "already-complete", "{replay}");
@@ -2279,7 +3050,7 @@ fn adversarial_12_replayed_idempotency_identity_observes_completion() {
     assert_eq!(replay["childExecutions"], 0);
     assert_eq!(replay["workspaceCreated"], false);
     assert_eq!(replay["terminalEvidence"], json!(terminal));
-    assert_eq!(marker_lines(&sandbox.marker()), marker_before);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), marker_before);
 }
 
 #[test]
@@ -2288,7 +3059,11 @@ fn adversarial_13_interruption_before_adapter_effect_is_uncertain() {
     // Claim is durable, the adapter has not run.
     let (code, _first) = run_worker_b(&sandbox, &[(ENV_CRASH_AFTER_MARK, "1".to_string())]);
     assert_eq!(code, 44, "crash injection must fire after the durable mark");
-    assert_eq!(marker_lines(&sandbox.marker()), 0, "no adapter effect yet");
+    assert_eq!(
+        marker_lines(&remap_marker(&sandbox)),
+        0,
+        "no adapter effect yet"
+    );
     let handoff = parse_handoff(&sandbox.checkpoint_path());
     let held = claim_entry(&sandbox.source(), &claim_key_for(&handoff))
         .expect("registry readable")
@@ -2300,7 +3075,7 @@ fn adversarial_13_interruption_before_adapter_effect_is_uncertain() {
     assert_eq!(second["outcome"], "in-progress", "{second}");
     assert_eq!(second["effectClass"], "effect-outcome-uncertain");
     assert_eq!(second["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
 }
 
 #[test]
@@ -2312,7 +3087,7 @@ fn adversarial_14_interruption_after_adapter_effect_before_commit() {
         "crash injection must fire after the adapter effect"
     );
     assert_eq!(
-        marker_lines(&sandbox.marker()),
+        marker_lines(&remap_marker(&sandbox)),
         1,
         "the adapter child really executed"
     );
@@ -2322,7 +3097,7 @@ fn adversarial_14_interruption_after_adapter_effect_before_commit() {
     assert_eq!(second["effectClass"], "effect-outcome-uncertain");
     assert_eq!(second["adapterExecutions"], 0);
     assert_eq!(
-        marker_lines(&sandbox.marker()),
+        marker_lines(&remap_marker(&sandbox)),
         1,
         "re-entry must not repeat the uncertain effect"
     );
@@ -2338,14 +3113,355 @@ fn adversarial_15_interrupted_adapter_process_records_failure() {
     assert_eq!(first["childExecutions"], 1);
     assert_eq!(first["effectClass"], "child-executed-response-rejected");
     assert_eq!(first["effectOutcomeUncertain"], true);
-    let marker_after = marker_lines(&sandbox.marker());
+    let marker_after = marker_lines(&remap_marker(&sandbox));
     assert_eq!(marker_after, 1);
 
     let (code, second) = run_worker_b(&sandbox, &[]);
     assert_eq!(code, 3, "{second}");
     assert_eq!(second["outcome"], "failed-previously", "{second}");
+    assert_eq!(
+        second["priorFailure"]["effectClass"],
+        "post-start-uncertain"
+    );
+    assert_eq!(second["effectOutcomeUncertain"], true);
     assert_eq!(second["adapterExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), marker_after);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), marker_after);
+}
+
+// ---------------------------------------------------------------------------
+// R4 repairs: after-state, authority-governed permit, remap symlinks, marker
+// channel, full-digest idempotency, durable failure classification
+// ---------------------------------------------------------------------------
+
+/// The durable idempotency key uses the COMPLETE digest: two valid digests
+/// sharing the old 16-hex prefix must not collide, and malformed digests are
+/// rejected.
+#[test]
+fn adversarial_05b_full_digest_claim_keys_do_not_collide() {
+    let a = format!("{}{}", "a".repeat(16), "0".repeat(48));
+    let b = format!("{}{}", "a".repeat(16), "1".repeat(48));
+    assert_eq!(
+        &a[..16],
+        &b[..16],
+        "the old truncated key would collide here"
+    );
+    let key_a = claim_key(&a, STEP2).expect("valid digest");
+    let key_b = claim_key(&b, STEP2).expect("valid digest");
+    assert_ne!(key_a, key_b);
+    assert!(key_a.contains(&a));
+    assert!(key_b.contains(&b));
+    let malformed = vec![
+        String::new(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ];
+    for value in &malformed {
+        assert!(claim_key(value, STEP2).is_err(), "{value:?}");
+    }
+}
+
+/// The marker channel is rooted in the worker's own cwd: a control file
+/// outside the workspace cannot enable it, and nothing outside is written.
+#[tokio::test]
+async fn marker_control_outside_workspace_is_inert() {
+    let root = tempfile::tempdir().expect("workspace");
+    let outside = tempfile::tempdir().expect("outside");
+    enable_marker(outside.path());
+    let case = run_protocol_case_in(root.path(), "echo", PROTOCOL_BRIDGE_CAPABILITY, None).await;
+    assert!(case.error.is_none(), "{:?}", case.error);
+    assert_eq!(
+        case.child_starts, 0,
+        "an outside control file must not enable the marker"
+    );
+    assert!(!workspace_marker(root.path()).exists());
+    assert!(!workspace_marker(outside.path()).exists());
+}
+
+/// A link placed at the fixed marker path is refused, never followed.
+#[tokio::test]
+async fn marker_effects_symlink_is_not_followed() {
+    let root = tempfile::tempdir().expect("workspace");
+    let outside = tempfile::tempdir().expect("outside");
+    enable_marker(root.path());
+    let effects = workspace_marker(root.path());
+    make_dir_link(outside.path(), &effects).expect("link at the marker path");
+    let case = run_protocol_case_in(root.path(), "echo", PROTOCOL_BRIDGE_CAPABILITY, None).await;
+    assert!(case.error.is_none(), "{:?}", case.error);
+    assert_eq!(case.child_starts, 0, "a linked marker path is refused");
+    assert_eq!(
+        std::fs::read_dir(outside.path())
+            .map(|entries| entries.count())
+            .unwrap_or(1),
+        0,
+        "nothing may be written outside the workspace"
+    );
+    remove_dir_link(&effects);
+}
+
+/// A valid DOWNGRADE that excludes process execution must refuse before the
+/// child starts: the narrowed authority drives the SPEC 007 pair and the
+/// actual GovernancePermit, not just a comparison.
+#[test]
+fn authority_downgrade_refuses_before_child() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut narrowed = handoff.portable_state.authority.clone();
+    narrowed.authority = AuthorityLevel::Propose;
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(
+            ENV_RESUME_AUTHORITY,
+            serde_json::to_string(&narrowed).unwrap(),
+        )],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "authority-insufficient-for-effect", "{b}");
+    assert_eq!(b["workspaceCreated"], false);
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(b["childExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    assert_eq!(
+        b["declaredAuthorityProfile"]["mutation"], "explicit",
+        "declared authority comes from the persisted checkpoint"
+    );
+    assert_eq!(
+        b["effectiveAuthorityProfile"]["mutation"], "none",
+        "effective authority comes from the accepted downgrade"
+    );
+    assert_eq!(
+        b["compatibility"]["status"], "Compatible",
+        "SPEC 007 itself accepts the narrowed pair"
+    );
+    assert_eq!(
+        b["invocationPermitAuthorized"], false,
+        "the derived permit must not authorize process execution"
+    );
+    assert_eq!(b["permittedCapabilities"], json!([]));
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none(),
+        "a refusal before the claim consumes no claim"
+    );
+}
+
+/// Control for the downgrade: the existing helper mapping grants the bridge
+/// capability at apply-capable levels and withholds it below them.
+#[test]
+fn permitted_capability_set_follows_authority() {
+    assert!(permitted_capabilities(AuthorityLevel::Review).is_empty());
+    assert!(permitted_capabilities(AuthorityLevel::Propose).is_empty());
+    assert_eq!(
+        permitted_capabilities(AuthorityLevel::Assist),
+        [PROTOCOL_BRIDGE_CAPABILITY].as_slice()
+    );
+    assert_eq!(
+        permitted_capabilities(AuthorityLevel::Execute),
+        [PROTOCOL_BRIDGE_CAPABILITY].as_slice()
+    );
+    let manifest = node_manifest(PROTOCOL_NODE_ID);
+    let denied = common::permit_for(
+        &[PROTOCOL_NODE_ID],
+        permitted_capabilities(AuthorityLevel::Propose),
+    );
+    assert!(
+        denied
+            .ensure_request(&manifest, PROTOCOL_BRIDGE_CAPABILITY)
+            .is_err()
+    );
+    let allowed = common::permit_for(
+        &[PROTOCOL_NODE_ID],
+        permitted_capabilities(AuthorityLevel::Execute),
+    );
+    assert!(
+        allowed
+            .ensure_request(&manifest, PROTOCOL_BRIDGE_CAPABILITY)
+            .is_ok()
+    );
+}
+
+#[test]
+fn adversarial_08b_preexisting_symlink_remap_refuses() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let outside = tempfile::tempdir().expect("outside");
+    let link = sandbox.root().join("escape-link");
+    make_dir_link(outside.path(), &link).expect("directory link");
+    let requested = link.join("workspaces");
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(ENV_REMAP_ROOT, requested.to_string_lossy().into_owned())],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "workspace-remap-unapproved", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    assert_eq!(
+        std::fs::read_dir(outside.path())
+            .map(|entries| entries.count())
+            .unwrap_or(1),
+        0,
+        "nothing may be created through the link"
+    );
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none()
+    );
+    remove_dir_link(&link);
+}
+
+#[test]
+fn adversarial_08c_dangling_symlink_remap_refuses() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let target = sandbox.root().join("vanishing-target");
+    std::fs::create_dir_all(&target).expect("target dir");
+    let link = sandbox.root().join("dangling-link");
+    make_dir_link(&target, &link).expect("directory link");
+    std::fs::remove_dir_all(&target).expect("remove target, leaving a dangling link");
+    let requested = link.join("workspaces");
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(ENV_REMAP_ROOT, requested.to_string_lossy().into_owned())],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "workspace-remap-unapproved", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    assert!(!target.exists());
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none()
+    );
+    remove_dir_link(&link);
+}
+
+/// Deterministic substitution between resolve and create: the resolved root is
+/// swapped for a link to an unapproved directory. Creation must refuse without
+/// creating anything outside or consuming a claim.
+#[test]
+fn adversarial_08d_remap_swap_between_validation_and_use_refuses() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let outside = tempfile::tempdir().expect("outside");
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[
+            (ENV_SWAP_REMAP, "1".to_string()),
+            (
+                ENV_SWAP_TARGET,
+                outside.path().to_string_lossy().into_owned(),
+            ),
+        ],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "workspace-remap-unapproved", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    assert_eq!(
+        std::fs::read_dir(outside.path())
+            .map(|entries| entries.count())
+            .unwrap_or(1),
+        0,
+        "the swapped link must not yield outside creation"
+    );
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none()
+    );
+    remove_dir_link(&sandbox.workspaces_b());
+}
+
+/// Crash after the evidence bundle but before the terminal claim: re-entry is
+/// uncertain and refuses to execute again.
+#[test]
+fn crash_after_evidence_before_claim_is_uncertain() {
+    let (sandbox, _a) = completed_handoff();
+    let (code, _first) = run_worker_b(&sandbox, &[(ENV_CRASH_AFTER_EVIDENCE, "1".to_string())]);
+    assert_eq!(code, 45, "crash injection must fire after evidence");
+    assert!(sandbox.checkpoint_dir().join(EVIDENCE_BUNDLE_FILE).exists());
+    assert!(sandbox.checkpoint_dir().join(AFTER_STATE_FILE).exists());
+    let (code, second) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{second}");
+    assert_eq!(second["outcome"], "in-progress", "{second}");
+    assert_eq!(second["effectOutcomeUncertain"], true);
+    assert_eq!(
+        marker_lines(&remap_marker(&sandbox)),
+        1,
+        "the uncertain effect must not be repeated"
+    );
+}
+
+#[test]
+fn terminal_evidence_missing_fails_closed() {
+    let (sandbox, _a, _b) = completed_continuation();
+    std::fs::remove_file(sandbox.checkpoint_dir().join(EVIDENCE_BUNDLE_FILE))
+        .expect("remove evidence bundle");
+    let (code, replay) = run_worker_b_to(&sandbox, &[], &sandbox.result_b_second());
+    assert_eq!(code, 3, "{replay}");
+    assert_eq!(replay["outcome"], "terminal-evidence-uncertain", "{replay}");
+    assert_eq!(replay["effectClass"], "effect-outcome-uncertain");
+    assert_eq!(replay["effectOutcomeUncertain"], true);
+    assert_eq!(replay["adapterExecutions"], 0);
+}
+
+#[test]
+fn terminal_after_state_corrupt_fails_closed() {
+    let (sandbox, _a, _b) = completed_continuation();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    // Replace the completed after-state with the original pending state: the
+    // bundle still references the completed digest, so replay must refuse.
+    portable_state::export_portable_state(
+        &handoff.portable_state,
+        &sandbox.checkpoint_dir().join(AFTER_STATE_FILE),
+    )
+    .expect("rewrite after-state");
+    let (code, replay) = run_worker_b_to(&sandbox, &[], &sandbox.result_b_second());
+    assert_eq!(code, 3, "{replay}");
+    assert_eq!(replay["outcome"], "terminal-evidence-uncertain", "{replay}");
+    assert_eq!(replay["effectOutcomeUncertain"], true);
+    assert_eq!(replay["adapterExecutions"], 0);
+}
+
+/// A failure where the child provably never started is preserved as such
+/// across a restart, never relabelled as an uncertain post-start effect.
+#[test]
+fn adversarial_15b_no_effect_failure_is_preserved_across_restart() {
+    let (sandbox, _a) = completed_handoff();
+    let wrong_exe = std::env::current_exe()
+        .expect("test exe")
+        .to_string_lossy()
+        .into_owned();
+    let (code, first) = run_worker_b(&sandbox, &[(ENV_PROTOCOL_EXE, wrong_exe)]);
+    assert_eq!(code, 3, "{first}");
+    assert_eq!(first["outcome"], "adapter-failed", "{first}");
+    assert_eq!(first["adapterExecutions"], 1);
+    assert_eq!(
+        first["childExecutions"], 0,
+        "the allowlist refusal precedes any spawn"
+    );
+    assert_eq!(first["effectClass"], "refusal-before-execution");
+    assert_eq!(first["effectOutcomeUncertain"], false);
+    assert_eq!(
+        first["priorFailure"]["effectClass"],
+        "refusal-before-execution"
+    );
+
+    let (code, second) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{second}");
+    assert_eq!(second["outcome"], "failed-previously", "{second}");
+    assert_eq!(
+        second["effectClass"], "refusal-before-execution",
+        "known-no-effect must survive the restart"
+    );
+    assert_eq!(second["effectOutcomeUncertain"], false);
+    assert_eq!(second["adapterExecutions"], 0);
+    assert_eq!(second["priorFailure"]["childStarts"], 0);
 }
 
 #[test]
@@ -2360,13 +3476,13 @@ fn adversarial_16_replay_after_durable_completion_is_already_complete() {
         first["terminalEvidence"],
         json!(terminal_before.clone().unwrap())
     );
-    let marker_before = marker_lines(&sandbox.marker());
+    let marker_before = marker_lines(&remap_marker(&sandbox));
     let (code, replay) = run_worker_b_to(&sandbox, &[], &sandbox.result_b_second());
     assert_eq!(code, 0, "{replay}");
     assert_eq!(replay["outcome"], "already-complete");
     assert_eq!(replay["adapterExecutions"], 0);
     assert_eq!(replay["childExecutions"], 0);
-    assert_eq!(marker_lines(&sandbox.marker()), marker_before);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), marker_before);
     let terminal_after = claim_entry(&sandbox.source(), &key)
         .expect("registry readable")
         .and_then(|entry| entry.proposal_id);
