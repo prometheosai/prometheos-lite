@@ -346,6 +346,107 @@ async fn dispatch(
     .await
 }
 
+fn degrading_requirements() -> WorkRequirements {
+    serde_json::from_value(json!({
+        "id": "reqs-degrade",
+        "schemaVersion": SUPPORTED_CAPABILITY_SCHEMA_VERSION,
+        "version": "1.0.0",
+        "requiredSpecVersion": SUPPORTED_CAPABILITY_SCHEMA_VERSION,
+        "degradationPermitted": true,
+        "forbidSubstitution": true,
+        "requiredCapabilities": [NATIVE_INSPECT_CAPABILITY],
+        "optionalCapabilities": ["optional.effect"],
+    }))
+    .expect("degrading requirements parse")
+}
+
+#[derive(Clone)]
+struct CountingProbeHarness {
+    declaration: HarnessDeclarationV1,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl prometheos_lite::workflow::execution_harness::ExecutionHarness for CountingProbeHarness {
+    fn declaration(&self) -> &HarnessDeclarationV1 {
+        &self.declaration
+    }
+
+    async fn run(
+        &self,
+        _step: prometheos_lite::workflow::execution_harness::HarnessStep,
+        _dispatch: &mut prometheos_lite::workflow::execution_harness::HarnessDispatch<'_>,
+    ) -> anyhow::Result<prometheos_lite::workflow::execution_harness::HarnessOutcome> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("counting probe harness must not be invoked")
+    }
+}
+
+struct DegradingFixture {
+    _dir: TempDir,
+    calls: Arc<AtomicUsize>,
+    harness_registry: HarnessRegistry,
+    runner: NodeRunner,
+}
+
+fn degrading_fixture() -> DegradingFixture {
+    let dir = tempfile::Builder::new()
+        .prefix("route-degrade-fixture")
+        .tempdir()
+        .expect("tempdir");
+    std::fs::write(dir.path().join("payload.txt"), "slice-b-route").expect("fixture file");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut capability_registry = CapabilityRegistry::new();
+    capability_registry.declare(
+        NATIVE_INSPECT_CAPABILITY,
+        counted_native_capability(counter, dir.path().to_path_buf()),
+    );
+    let permit = permit_for(&[NODE_ID], &[NATIVE_INSPECT_CAPABILITY]);
+    let runner = NodeRunner::new(capability_registry, permit);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut declaration = probe_candidate_declaration("v1");
+    declaration.claimed_capabilities = vec![
+        NATIVE_INSPECT_CAPABILITY.to_string(),
+        "optional.effect".to_string(),
+    ];
+    declaration.declared_capabilities = declaration.claimed_capabilities.clone();
+    let mut harness_registry = HarnessRegistry::new();
+    harness_registry
+        .register(Box::new(CountingProbeHarness {
+            declaration: declaration.sealed(),
+            calls: calls.clone(),
+        }))
+        .expect("degrading probe registers");
+    DegradingFixture {
+        _dir: dir,
+        calls,
+        harness_registry,
+        runner,
+    }
+}
+
+fn routed_set_with_requirements(
+    requirements: WorkRequirements,
+    candidates: Vec<RouteCandidateV1>,
+) -> RoutedSet {
+    let requirements = Box::leak(Box::new(requirements));
+    let authority = Box::leak(Box::new(authority()));
+    RoutedSet {
+        request: RouteResolutionRequest {
+            route_set_id: "routes-degrade".to_string(),
+            route_set_version: "1.0.0".to_string(),
+            candidates,
+            pinned_candidate_id: None,
+            requirements,
+            authority_declared: authority,
+            authority_effective: authority,
+            profile: RouteProfile::Standard,
+            evaluated_at: "2026-12-01T12:00:00Z".to_string(),
+            workspace: None,
+        },
+    }
+}
+
 #[tokio::test]
 async fn authorized_route_executes_exactly_once() {
     let mut fixture = fixture();
@@ -624,6 +725,115 @@ async fn dispatch_time_semantic_drift_refuses_before_effects() {
     .await
     .expect_err("semantic drift must refuse");
     assert_eq!(fixture.counter.load(Ordering::SeqCst), 0);
+    assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
+}
+
+#[tokio::test]
+async fn resealed_effective_profile_readding_an_omitted_capability_refuses() {
+    let mut fixture = degrading_fixture();
+    let set = routed_set_with_requirements(
+        degrading_requirements(),
+        vec![candidate("native-degrade", 10)],
+    );
+    let mut resolution =
+        resolve_route(&set.request, &fixture.harness_registry).expect("degraded route resolves");
+    assert_eq!(
+        resolution.evidence.decision_evidence.omissions,
+        vec!["optional.effect".to_string()]
+    );
+    assert!(
+        !resolution
+            .snapshot
+            .effective_profile
+            .effective
+            .capabilities
+            .iter()
+            .any(|capability| capability == "optional.effect"),
+        "the omitted capability must not be effective"
+    );
+    // Attacker re-adds the omitted capability and recomputes every unkeyed digest.
+    resolution
+        .snapshot
+        .effective_profile
+        .effective
+        .capabilities
+        .push("optional.effect".to_string());
+    resolution.snapshot.content_digest = Some(
+        resolution
+            .snapshot
+            .try_compute_digest()
+            .expect("snapshot digest"),
+    );
+    resolution.evidence.snapshot_digest = resolution.snapshot.content_digest.clone().unwrap();
+    resolution.evidence.content_digest = Some(
+        resolution
+            .evidence
+            .try_compute_digest()
+            .expect("evidence digest"),
+    );
+    assert!(
+        resolution.evidence.verify().is_ok(),
+        "the resealed evidence is internally coherent"
+    );
+    let err = dispatch_resolved_route(RoutedDispatchRequest {
+        resolution: &resolution,
+        original_request: &set.request,
+        registry: &fixture.harness_registry,
+        runner: &mut fixture.runner,
+        manifest: &manifest(),
+        local_restrictions: &restrictions(),
+        known_secrets: vec![],
+        clock: &FixedTrustedTimeSource::new("2026-12-01T12:00:01Z"),
+        step: step(),
+    })
+    .await
+    .expect_err("re-added omitted capability must refuse");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
+}
+
+#[tokio::test]
+async fn resealed_effective_profile_dropping_a_capability_refuses() {
+    let mut fixture = degrading_fixture();
+    let set = routed_set_with_requirements(
+        degrading_requirements(),
+        vec![candidate("native-degrade", 10)],
+    );
+    let mut resolution =
+        resolve_route(&set.request, &fixture.harness_registry).expect("degraded route resolves");
+    resolution
+        .snapshot
+        .effective_profile
+        .effective
+        .capabilities
+        .retain(|capability| capability != NATIVE_INSPECT_CAPABILITY);
+    resolution.snapshot.content_digest = Some(
+        resolution
+            .snapshot
+            .try_compute_digest()
+            .expect("snapshot digest"),
+    );
+    resolution.evidence.snapshot_digest = resolution.snapshot.content_digest.clone().unwrap();
+    resolution.evidence.content_digest = Some(
+        resolution
+            .evidence
+            .try_compute_digest()
+            .expect("evidence digest"),
+    );
+    let err = dispatch_resolved_route(RoutedDispatchRequest {
+        resolution: &resolution,
+        original_request: &set.request,
+        registry: &fixture.harness_registry,
+        runner: &mut fixture.runner,
+        manifest: &manifest(),
+        local_restrictions: &restrictions(),
+        known_secrets: vec![],
+        clock: &FixedTrustedTimeSource::new("2026-12-01T12:00:01Z"),
+        step: step(),
+    })
+    .await
+    .expect_err("removed non-omitted capability must refuse");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
 }
 
