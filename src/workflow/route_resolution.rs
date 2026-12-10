@@ -284,8 +284,7 @@ pub struct CompatibilityDecisionEvidenceV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_declared: Option<crate::workflow::soma::profile::Boundaries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requirement_constraints:
-        Option<crate::workflow::soma::capability::RequirementConstraints>,
+    pub requirement_constraints: Option<crate::workflow::soma::capability::RequirementConstraints>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<crate::workflow::soma::capability::Freshness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,8 +464,11 @@ impl CompatibilityDecisionEvidenceV1 {
         .map_err(|error| anyhow::anyhow!("supported capability version is invalid: {error:?}"))?;
         let decision_semver = crate::workflow::soma::types::SemVer::parse(&self.decision_version)
             .map_err(|error| {
-                anyhow::anyhow!("decision version {:?} is invalid: {error:?}", self.decision_version)
-            })?;
+            anyhow::anyhow!(
+                "decision version {:?} is invalid: {error:?}",
+                self.decision_version
+            )
+        })?;
         ensure!(
             decision_semver.is_compatible_with(&supported),
             "decision version {:?} is not compatible with the supported capability bundle",
@@ -579,7 +581,9 @@ impl CompatibilityDecisionEvidenceV1 {
         );
         for adapter in &self.selected_adapters {
             ensure!(
-                !adapter.family.is_empty() && !adapter.name.is_empty() && !adapter.revision.is_empty(),
+                !adapter.family.is_empty()
+                    && !adapter.name.is_empty()
+                    && !adapter.revision.is_empty(),
                 "selected adapter identity fields must not be empty"
             );
         }
@@ -614,7 +618,11 @@ impl CompatibilityDecisionEvidenceV1 {
             let support = self.capability_support.as_ref();
             if let Some(continuity) = &constraints.continuity {
                 for (label, required, supported) in [
-                    ("resume", continuity.resume, support.and_then(|s| s.resume_support)),
+                    (
+                        "resume",
+                        continuity.resume,
+                        support.and_then(|s| s.resume_support),
+                    ),
                     (
                         "checkpointImport",
                         continuity.checkpoint_import,
@@ -664,9 +672,10 @@ impl CompatibilityDecisionEvidenceV1 {
             if let Some(adapters) = &constraints.adapter_requirements {
                 for requirement in adapters {
                     ensure!(
-                        self.selected_adapters.iter().any(|adapter| adapter.family
-                            == requirement.family
-                            && adapter.revision.as_str() >= requirement.min_revision.as_str()),
+                        self.selected_adapters
+                            .iter()
+                            .any(|adapter| adapter.family == requirement.family
+                                && adapter.revision.as_str() >= requirement.min_revision.as_str()),
                         "adapter requirement {} >= {} is not satisfied",
                         requirement.family,
                         requirement.min_revision
@@ -690,7 +699,9 @@ impl CompatibilityDecisionEvidenceV1 {
                             bail!("hard limit {dimension} exceeds the runtime budget ceiling");
                         }
                         crate::workflow::soma::types::Cmp::Incomparable => {
-                            bail!("hard limit {dimension} is incomparable with the runtime budget ceiling");
+                            bail!(
+                                "hard limit {dimension} is incomparable with the runtime budget ceiling"
+                            );
                         }
                         crate::workflow::soma::types::Cmp::NotGreater => {}
                     }
@@ -752,9 +763,7 @@ fn boundary_rank(boundary: Option<crate::workflow::soma::profile::Boundary>) -> 
 }
 
 /// Mirrors SOMA's published `rank_process` ordering (none &lt; allow &lt; deny).
-fn process_boundary_rank(
-    boundary: Option<crate::workflow::soma::profile::ProcessBoundary>,
-) -> u8 {
+fn process_boundary_rank(boundary: Option<crate::workflow::soma::profile::ProcessBoundary>) -> u8 {
     use crate::workflow::soma::profile::ProcessBoundary;
     match boundary {
         None | Some(ProcessBoundary::None) => 0,

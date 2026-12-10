@@ -1558,9 +1558,8 @@ fn soma_effect_classes_are_not_conflated_with_harness_claimed_capabilities() {
         evaluated_at: "2026-10-22T12:00:00Z".to_string(),
         workspace: None,
     };
-    let resolution = resolve_route(&request, &registry).expect(
-        "SOMA coverage is the runtime effect class, not the harness invocation capability",
-    );
+    let resolution = resolve_route(&request, &registry)
+        .expect("SOMA coverage is the runtime effect class, not the harness invocation capability");
     assert!(
         resolution
             .evidence
@@ -1739,8 +1738,8 @@ fn decision_evidence_serializes_no_raw_authority_material() {
     assert!(text.contains("authorityEffectiveDigest"));
 }
 
-fn degraded_evidence_with_freshness(
-) -> prometheos_lite::workflow::route_resolution::RouteEvidenceV1 {
+fn degraded_evidence_with_freshness() -> prometheos_lite::workflow::route_resolution::RouteEvidenceV1
+{
     let registry = registry(vec![degrading_declaration()]);
     let reqs = requirements_with(json!({
         "optionalCapabilities": ["optional.capability"],
@@ -1777,7 +1776,10 @@ fn assert_structural_failure(
 fn degrading_declaration_is_valid_and_registers() {
     let declaration = degrading_declaration();
     let findings = declaration.validate();
-    assert!(findings.is_empty(), "declaration must validate: {findings:?}");
+    assert!(
+        findings.is_empty(),
+        "declaration must validate: {findings:?}"
+    );
     let mut registry = HarnessRegistry::new();
     registry
         .register(Box::new(ProbeHarness::new(declaration)))
@@ -1810,8 +1812,7 @@ fn structural_verification_rejects_semantic_mutations_with_recomputed_digest() {
     assert_structural_failure(evidence, "unsupported decision version");
     let mut evidence = base;
     evidence.substitution_permitted = true;
-    evidence.substitutions =
-        vec![serde_json::from_value(json!({"from": "a", "to": "b"})).unwrap()];
+    evidence.substitutions = vec![serde_json::from_value(json!({"from": "a", "to": "b"})).unwrap()];
     assert_structural_failure(evidence, "substitution without a reason");
 }
 
@@ -1844,7 +1845,9 @@ fn semantic_digest_is_time_independent_but_tracks_stable_fields() {
         "timestamp-only change must preserve semantic equality"
     );
     let mut drifted = first.evidence.decision_evidence.clone();
-    drifted.capabilities_covered.push("drift.capability".to_string());
+    drifted
+        .capabilities_covered
+        .push("drift.capability".to_string());
     assert_ne!(
         first.evidence.decision_evidence.semantic_digest().unwrap(),
         drifted.semantic_digest().unwrap(),
@@ -1865,11 +1868,7 @@ fn full_source_decision_digest_binds_to_route_evidence() {
 #[test]
 fn effective_invocation_invariant_rejects_readded_and_removed_capabilities() {
     use prometheos_lite::workflow::route_resolution::verify_effective_invocation_capabilities;
-    let claimed = vec![
-        "a".to_string(),
-        "b".to_string(),
-        "optional".to_string(),
-    ];
+    let claimed = vec!["a".to_string(), "b".to_string(), "optional".to_string()];
     let omissions = vec!["optional".to_string()];
     assert!(
         verify_effective_invocation_capabilities(
@@ -1889,8 +1888,7 @@ fn effective_invocation_invariant_rejects_readded_and_removed_capabilities() {
         "re-added omitted capability must be rejected"
     );
     assert!(
-        verify_effective_invocation_capabilities(&claimed, &omissions, &["a".to_string()])
-            .is_err(),
+        verify_effective_invocation_capabilities(&claimed, &omissions, &["a".to_string()]).is_err(),
         "removed non-omitted capability must be rejected"
     );
 }
@@ -1933,9 +1931,12 @@ fn structural_support_checks_reject_semantic_mutations_with_recomputed_digest() 
     assert_structural_failure(evidence, "locality not permitted");
 
     let mut evidence = base.clone();
-    evidence.requirement_constraints.as_mut().unwrap().privacy =
-        Some(vec!["p1".to_string()]);
-    evidence.capability_support.as_mut().unwrap().privacy_classes = Some(vec![]);
+    evidence.requirement_constraints.as_mut().unwrap().privacy = Some(vec!["p1".to_string()]);
+    evidence
+        .capability_support
+        .as_mut()
+        .unwrap()
+        .privacy_classes = Some(vec![]);
     assert_structural_failure(evidence, "missing privacy class support");
 
     let mut evidence = base.clone();
@@ -1943,8 +1944,9 @@ fn structural_support_checks_reject_semantic_mutations_with_recomputed_digest() 
         .requirement_constraints
         .as_mut()
         .unwrap()
-        .adapter_requirements =
-        Some(vec![serde_json::from_value(json!({"family": "x", "minRevision": "v9"})).unwrap()]);
+        .adapter_requirements = Some(vec![
+        serde_json::from_value(json!({"family": "x", "minRevision": "v9"})).unwrap(),
+    ]);
     evidence.selected_adapters = vec![
         serde_json::from_value(json!({"family": "x", "name": "n", "revision": "v1"})).unwrap(),
     ];
@@ -1956,8 +1958,11 @@ fn structural_support_checks_reject_semantic_mutations_with_recomputed_digest() 
         .as_mut()
         .unwrap()
         .hard_limits = Some(budgets_tokens_cost(1000, 0));
-    evidence.capability_support.as_mut().unwrap().budget_ceilings =
-        Some(budgets_tokens_cost(10, 0));
+    evidence
+        .capability_support
+        .as_mut()
+        .unwrap()
+        .budget_ceilings = Some(budgets_tokens_cost(10, 0));
     assert_structural_failure(evidence, "hard limit beyond runtime ceiling");
 
     let mut evidence = base;

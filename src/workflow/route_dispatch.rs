@@ -516,7 +516,11 @@ pub async fn dispatch_resolved_route(
                 "refreshed decision evidence does not verify: {error}"
             ))
         })?;
-    if refreshed.evidence.decision_evidence.content_digest.as_deref()
+    if refreshed
+        .evidence
+        .decision_evidence
+        .content_digest
+        .as_deref()
         != Some(refreshed.evidence.decision_evidence_digest.as_str())
     {
         return Err(RoutedDispatchFailure::refused(
@@ -541,7 +545,8 @@ pub async fn dispatch_resolved_route(
         || refreshed_evidence.declarations != sealed_evidence.declarations
         || refreshed_evidence.degradation_permitted != sealed_evidence.degradation_permitted
         || refreshed_evidence.substitution_permitted != sealed_evidence.substitution_permitted
-        || refreshed_evidence.authority_declared_digest != sealed_evidence.authority_declared_digest
+        || refreshed_evidence.authority_declared_digest
+            != sealed_evidence.authority_declared_digest
         || refreshed_evidence.authority_effective_digest
             != sealed_evidence.authority_effective_digest
         || refreshed_evidence.requirement_constraints != sealed_evidence.requirement_constraints

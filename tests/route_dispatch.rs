@@ -501,8 +501,7 @@ async fn attempt_binds_registry_candidate_provider_model_and_workspace() {
     assert_eq!(attempt.manifest_digest.len(), 64);
     assert_eq!(attempt.schema_version, "2.0.0");
     assert_eq!(
-        attempt.decision_evidence_digest,
-        resolution.evidence.decision_evidence_digest,
+        attempt.decision_evidence_digest, resolution.evidence.decision_evidence_digest,
         "the attempt must bind the same decision-evidence digest as the route evidence"
     );
     assert!(
