@@ -772,8 +772,20 @@ async fn resealed_effective_profile_readding_an_omitted_capability_refuses() {
             .expect("evidence digest"),
     );
     assert!(
+        resolution.snapshot.verify().is_ok(),
+        "attacker-resealed snapshot must remain digest-valid and profile-audited"
+    );
+    assert!(
         resolution.evidence.verify().is_ok(),
-        "the resealed evidence is internally coherent"
+        "attacker-resealed route evidence must remain digest-valid"
+    );
+    assert!(
+        prometheos_lite::workflow::route_resolution::verify_route_evidence_binding(
+            &resolution.evidence,
+            &resolution.snapshot,
+        )
+        .is_ok(),
+        "attacker-resealed snapshot and route evidence must remain cross-bound"
     );
     let err = dispatch_resolved_route(RoutedDispatchRequest {
         resolution: &resolution,
@@ -789,7 +801,14 @@ async fn resealed_effective_profile_readding_an_omitted_capability_refuses() {
     .await
     .expect_err("re-added omitted capability must refuse");
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
+    match &err {
+        RoutedDispatchFailure::Refused(reason) => assert_eq!(
+            reason.to_string(),
+            "refreshed effective execution profile drifted from the sealed profile",
+            "refusal must come from the complete refreshed-profile comparison"
+        ),
+        other => panic!("expected profile-drift refusal, got: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -801,6 +820,30 @@ async fn resealed_effective_profile_dropping_a_capability_refuses() {
     );
     let mut resolution =
         resolve_route(&set.request, &fixture.harness_registry).expect("degraded route resolves");
+    assert!(
+        resolution
+            .snapshot
+            .effective_profile
+            .effective
+            .capabilities
+            .iter()
+            .any(|capability| capability == NATIVE_INSPECT_CAPABILITY),
+        "the non-omitted capability must be effective before the attack"
+    );
+    assert!(
+        !resolution
+            .evidence
+            .decision_evidence
+            .omissions
+            .iter()
+            .any(|capability| capability == NATIVE_INSPECT_CAPABILITY),
+        "the non-omitted capability must not be in the omission list"
+    );
+    assert_eq!(
+        resolution.evidence.decision_evidence.omissions,
+        vec!["optional.effect".to_string()],
+        "the only omission must be the optional effect"
+    );
     resolution
         .snapshot
         .effective_profile
@@ -820,6 +863,32 @@ async fn resealed_effective_profile_dropping_a_capability_refuses() {
             .try_compute_digest()
             .expect("evidence digest"),
     );
+    assert!(
+        !resolution
+            .snapshot
+            .effective_profile
+            .effective
+            .capabilities
+            .iter()
+            .any(|capability| capability == NATIVE_INSPECT_CAPABILITY),
+        "the removed capability must be absent after the attack"
+    );
+    assert!(
+        resolution.snapshot.verify().is_ok(),
+        "attacker-resealed snapshot must remain digest-valid and profile-audited"
+    );
+    assert!(
+        resolution.evidence.verify().is_ok(),
+        "attacker-resealed route evidence must remain digest-valid"
+    );
+    assert!(
+        prometheos_lite::workflow::route_resolution::verify_route_evidence_binding(
+            &resolution.evidence,
+            &resolution.snapshot,
+        )
+        .is_ok(),
+        "attacker-resealed snapshot and route evidence must remain cross-bound"
+    );
     let err = dispatch_resolved_route(RoutedDispatchRequest {
         resolution: &resolution,
         original_request: &set.request,
@@ -834,7 +903,14 @@ async fn resealed_effective_profile_dropping_a_capability_refuses() {
     .await
     .expect_err("removed non-omitted capability must refuse");
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
-    assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
+    match &err {
+        RoutedDispatchFailure::Refused(reason) => assert_eq!(
+            reason.to_string(),
+            "refreshed effective execution profile drifted from the sealed profile",
+            "refusal must come from the complete refreshed-profile comparison"
+        ),
+        other => panic!("expected profile-drift refusal, got: {other:?}"),
+    }
 }
 
 #[tokio::test]
