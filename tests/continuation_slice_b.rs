@@ -66,7 +66,8 @@ use prometheos_lite::workflow::soma::capability::{
 use prometheos_lite::workflow::soma::contracts::AuthorityProfile;
 use prometheos_lite::workflow::workspace::{
     ADAPTER_REVISION, AdapterKind, GitWorktreeWorkspace, RemapAuthorization,
-    WORKSPACE_SCHEMA_VERSION, WorkspaceAdapter, WorkspaceManifestV1, WorkspaceMode, WorkspaceRefV1,
+    WORKSPACE_REF_SCHEMA_VERSION, WORKSPACE_SCHEMA_VERSION, WorkspaceAdapter, WorkspaceManifestV1,
+    WorkspaceMode, WorkspaceRefV1,
 };
 
 mod common;
@@ -337,6 +338,59 @@ async fn undeclared_capability_refuses_at_dispatch_with_zero_calls() {
     assert!(runner.journal().is_empty());
 }
 
+/// A real native checkpoint resumes in the native adapter and is REFUSED by
+/// the protocol adapter. The mismatch is intentional; continuation goes
+/// through portable state, never checkpoint-to-checkpoint.
+#[tokio::test]
+async fn native_checkpoint_is_not_accepted_by_protocol_adapter() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("a.txt"), "payload\n").expect("fixture file");
+    let mut registry = CapabilityRegistry::new();
+    registry.declare(
+        NATIVE_INSPECT_CAPABILITY,
+        native_capability(NativeInspectConfig::default(), root.path().to_path_buf()),
+    );
+    let mut runner = NodeRunner::new(
+        registry,
+        common::permit_for(&[NATIVE_NODE_ID], &[NATIVE_INSPECT_CAPABILITY]),
+    );
+    let native = NativeHarness::new();
+    let manifest = node_manifest(NATIVE_NODE_ID);
+    let restrictions = restrictions();
+    let step = HarnessStep {
+        step_id: STEP1.to_string(),
+        capability: NATIVE_INSPECT_CAPABILITY.to_string(),
+        args: json!({"path": "a.txt"}),
+    };
+    let outcome = {
+        let mut dispatch =
+            HarnessDispatch::new(&native, &manifest, &restrictions, vec![], &mut runner);
+        native.run(step, &mut dispatch).await.expect("native run")
+    };
+    let state = fixture_state();
+    let digest = portable_state::state_digest(&state).expect("portable digest");
+    let checkpoint = native
+        .checkpoint(&outcome, &digest)
+        .await
+        .expect("native checkpoint");
+    checkpoint.verify().expect("native checkpoint verifies");
+    native
+        .resume(&checkpoint, &digest)
+        .await
+        .expect("native adapter resumes its own checkpoint");
+    let protocol = ProtocolBridgeHarness::new();
+    let error = protocol
+        .resume(&checkpoint, &digest)
+        .await
+        .expect_err("protocol adapter must refuse a native checkpoint");
+    assert!(
+        error
+            .to_string()
+            .contains("harness checkpoint was exported by"),
+        "got: {error}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Cross-process continuation: durable handoff, separate processes,
 // native completed step -> protocol pending step
@@ -514,6 +568,11 @@ impl SliceBHandoff {
         );
         verify_journal_entry_digest(&self.harness_a_journal_entry)?;
 
+        anyhow::ensure!(
+            self.workspace_ref.schema_version == WORKSPACE_REF_SCHEMA_VERSION,
+            "workspace ref schema {:?} is not the post-write schema {WORKSPACE_REF_SCHEMA_VERSION:?}",
+            self.workspace_ref.schema_version
+        );
         self.workspace_ref
             .verify_manifest_attestation(&self.workspace_manifest)?;
         anyhow::ensure!(
@@ -1087,20 +1146,10 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
             vec![format!("native checkpoint does not verify: {error:#}")],
         ));
     }
-    // The adapter identity mismatch is intentional: a native checkpoint must
-    // never resume directly in the protocol adapter.
-    let protocol_probe = ProtocolBridgeHarness::new();
-    if protocol_probe
-        .resume(&handoff.harness_a, &digest)
-        .await
-        .is_ok()
-    {
-        return Ok(refusal(
-            result,
-            "cross-harness-resume-accepted",
-            vec!["a native checkpoint resumed in the protocol adapter".to_string()],
-        ));
-    }
+    // A's checkpoint is verified in A's own adapter above. It is NEVER used as
+    // B's continuation: the cross-harness handoff is the portable state, and B
+    // exports its own checkpoint from its own outcome later. The intentional
+    // identity mismatch is exercised by the dedicated refusal test.
 
     // ---- 4. Repository revision and artifact pins. ----
     let pin = match git(&inputs.source, &["rev-parse", CONTINUATION_REF]) {
@@ -1580,10 +1629,13 @@ fn run_child(test_name: &str, envs: &[(&str, String)]) -> Output {
         .arg(test_name)
         .arg("--test-threads=1")
         .arg("--nocapture");
-    // A fresh OS process: every Slice B variable inherited from this process
-    // is stripped, then the pinned experiment variables are set explicitly.
+    // A fresh OS process: every inherited continuation variable (Slice B and
+    // the older Slice A namespace) is stripped, then the pinned experiment
+    // variables are set explicitly. Nothing continuation-scoped leaks in.
     for (key, value) in std::env::vars_os() {
-        if !key.to_string_lossy().starts_with("PROMETHEOS_SLICE_B_") {
+        let name = key.to_string_lossy();
+        if !name.starts_with("PROMETHEOS_SLICE_B_") && !name.starts_with("PROMETHEOS_CONTINUATION_")
+        {
             command.env(key, value);
         }
     }
