@@ -575,6 +575,59 @@ async fn cross_artifact_mismatch_refuses_before_effects() {
 }
 
 #[tokio::test]
+async fn dispatch_time_semantic_drift_refuses_before_effects() {
+    let mut fixture = fixture();
+    let set = routed_set(vec![candidate("native-drift", 10)]);
+    let mut resolution =
+        resolve_route(&set.request, &fixture.harness_registry).expect("route resolves");
+    // A stable decision field is changed and every unkeyed digest is recomputed,
+    // simulating an attacker who can recompute canonical hashes.
+    resolution
+        .evidence
+        .decision_evidence
+        .capabilities_covered
+        .push("drift.capability".to_string());
+    resolution.evidence.decision_evidence.content_digest = Some(
+        resolution
+            .evidence
+            .decision_evidence
+            .try_compute_digest()
+            .expect("projection digest"),
+    );
+    resolution.evidence.decision_evidence_digest = resolution
+        .evidence
+        .decision_evidence
+        .content_digest
+        .clone()
+        .unwrap();
+    resolution.evidence.content_digest = Some(
+        resolution
+            .evidence
+            .try_compute_digest()
+            .expect("outer evidence digest"),
+    );
+    assert!(
+        resolution.evidence.verify().is_ok(),
+        "the tampered artifacts are internally coherent"
+    );
+    let err = dispatch_resolved_route(RoutedDispatchRequest {
+        resolution: &resolution,
+        original_request: &set.request,
+        registry: &fixture.harness_registry,
+        runner: &mut fixture.runner,
+        manifest: &manifest(),
+        local_restrictions: &restrictions(),
+        known_secrets: vec![],
+        clock: &FixedTrustedTimeSource::new("2026-12-01T12:00:01Z"),
+        step: step(),
+    })
+    .await
+    .expect_err("semantic drift must refuse");
+    assert_eq!(fixture.counter.load(Ordering::SeqCst), 0);
+    assert!(matches!(err, RoutedDispatchFailure::Refused(_)));
+}
+
+#[tokio::test]
 async fn swapped_candidate_model_refuses_before_effects() {
     let mut fixture = fixture();
     let candidates = vec![candidate("native-h", 10)];

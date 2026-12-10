@@ -363,6 +363,9 @@ impl CompatibilityDecisionEvidenceV1 {
     pub fn semantic_digest(&self) -> anyhow::Result<String> {
         let mut projection = self.clone();
         projection.evaluated_at = String::new();
+        // The source decision digest is time-bound (the full decision embeds
+        // evaluatedAt); it must not leak into the time-independent semantics.
+        projection.source_decision_digest = String::new();
         projection.content_digest = None;
         let value = serde_json::to_value(&projection).context("semantic projection serializes")?;
         soma::try_canonical_digest(&value)
@@ -476,8 +479,8 @@ impl CompatibilityDecisionEvidenceV1 {
         ensure!(
             self.declarations
                 .iter()
-                .any(|declaration| declaration.digest == self.capability_set_digest),
-            "no declaration provenance digest matches the capability-set digest"
+                .all(|declaration| declaration.digest == self.capability_set_digest),
+            "every declaration provenance digest must match the represented capability-set digest"
         );
         let mut unique_declarations = self.declarations.clone();
         unique_declarations.sort_by(|a, b| {
@@ -535,7 +538,7 @@ impl CompatibilityDecisionEvidenceV1 {
                     substitution
                         .reason
                         .as_deref()
-                        .map(|reason| !reason.is_empty())
+                        .map(|reason| !reason.trim().is_empty())
                         .unwrap_or(false),
                     "every substitution must carry a non-empty reason"
                 );
@@ -580,6 +583,120 @@ impl CompatibilityDecisionEvidenceV1 {
                 "selected adapter identity fields must not be empty"
             );
         }
+        if self.workspace_required.is_some() && self.workspace_declared.is_none() {
+            bail!("workspace is required but no workspace capability was declared");
+        }
+        if let (Some(required), Some(declared)) =
+            (&self.workspace_required, &self.workspace_declared)
+        {
+            for (label, need, have) in [
+                ("workspace", required.workspace, declared.workspace),
+                ("filesystem", required.filesystem, declared.filesystem),
+                ("git", required.git, declared.git),
+                ("secret", required.secret, declared.secret),
+            ] {
+                ensure!(
+                    boundary_rank(need) <= boundary_rank(have),
+                    "required {label} boundary is not satisfied by the declared workspace"
+                );
+            }
+            for (label, need, have) in [
+                ("process", required.process, declared.process),
+                ("network", required.network, declared.network),
+            ] {
+                ensure!(
+                    process_boundary_rank(need) <= process_boundary_rank(have),
+                    "required {label} boundary is not satisfied by the declared workspace"
+                );
+            }
+        }
+        if let Some(constraints) = &self.requirement_constraints {
+            let support = self.capability_support.as_ref();
+            if let Some(continuity) = &constraints.continuity {
+                for (label, required, supported) in [
+                    ("resume", continuity.resume, support.and_then(|s| s.resume_support)),
+                    (
+                        "checkpointImport",
+                        continuity.checkpoint_import,
+                        support.and_then(|s| s.checkpoint_import),
+                    ),
+                    (
+                        "checkpointExport",
+                        continuity.checkpoint_export,
+                        support.and_then(|s| s.checkpoint_export),
+                    ),
+                ] {
+                    if required == Some(true) {
+                        ensure!(
+                            supported == Some(true),
+                            "required continuity {label} is not supported by the runtime"
+                        );
+                    }
+                }
+            }
+            if constraints.require_evidence == Some(true) {
+                ensure!(
+                    support.and_then(|s| s.evidence_attachment) == Some(true),
+                    "required evidence attachment is not supported by the runtime"
+                );
+            }
+            if let Some(allowed) = &constraints.allowed_execution {
+                let locality = support.and_then(|s| s.locality);
+                ensure!(
+                    allowed.is_empty()
+                        || locality
+                            .map(|locality| allowed.contains(&locality))
+                            .unwrap_or(false),
+                    "runtime locality is missing or not permitted by the work contract"
+                );
+            }
+            if let Some(privacy) = &constraints.privacy {
+                let classes = support
+                    .and_then(|s| s.privacy_classes.clone())
+                    .unwrap_or_default();
+                for required in privacy {
+                    ensure!(
+                        classes.contains(required),
+                        "required privacy class {required:?} is not supported by the runtime"
+                    );
+                }
+            }
+            if let Some(adapters) = &constraints.adapter_requirements {
+                for requirement in adapters {
+                    ensure!(
+                        self.selected_adapters.iter().any(|adapter| adapter.family
+                            == requirement.family
+                            && adapter.revision.as_str() >= requirement.min_revision.as_str()),
+                        "adapter requirement {} >= {} is not satisfied",
+                        requirement.family,
+                        requirement.min_revision
+                    );
+                }
+            }
+            if let Some(hard_limits) = &constraints.hard_limits {
+                let ceilings = support.and_then(|s| s.budget_ceilings.as_ref());
+                for dimension in Budgets::DIMENSIONS {
+                    let Some(limit) = hard_limits.get(dimension) else {
+                        continue;
+                    };
+                    let Some(ceiling) = ceilings.and_then(|ceilings| ceilings.get(dimension))
+                    else {
+                        bail!(
+                            "hard limit {dimension} has no runtime budget ceiling to verify against"
+                        );
+                    };
+                    match crate::workflow::soma::types::number_cmp(limit, ceiling) {
+                        crate::workflow::soma::types::Cmp::Greater => {
+                            bail!("hard limit {dimension} exceeds the runtime budget ceiling");
+                        }
+                        crate::workflow::soma::types::Cmp::Incomparable => {
+                            bail!("hard limit {dimension} is incomparable with the runtime budget ceiling");
+                        }
+                        crate::workflow::soma::types::Cmp::NotGreater => {}
+                    }
+                }
+            }
+        }
         for required in &self.required_capabilities {
             ensure!(
                 self.capabilities_covered.contains(required),
@@ -591,6 +708,58 @@ impl CompatibilityDecisionEvidenceV1 {
             Some(actual) if *actual == expected => Ok(()),
             _ => bail!("decision evidence contentDigest does not verify"),
         }
+    }
+}
+
+/// Exact invocation-capability invariant: effective capabilities are the
+/// selected declaration's claimed invocation capabilities minus the exact
+/// SOMA omissions. No alias or effect-class mapping is applied.
+pub fn verify_effective_invocation_capabilities(
+    claimed: &[String],
+    omissions: &[String],
+    effective: &[String],
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let mut expected: Vec<String> = claimed
+        .iter()
+        .filter(|capability| !omissions.contains(capability))
+        .cloned()
+        .collect();
+    expected.sort();
+    expected.dedup();
+    let mut actual = effective.to_vec();
+    actual.sort();
+    actual.dedup();
+    ensure!(
+        actual == expected,
+        "effective invocation capabilities are not exactly claimed minus exact omissions (expected {expected:?}, got {actual:?})"
+    );
+    for omitted in omissions {
+        ensure!(
+            !actual.contains(omitted),
+            "omitted capability {omitted:?} remains in the effective profile"
+        );
+    }
+    Ok(())
+}
+
+fn boundary_rank(boundary: Option<crate::workflow::soma::profile::Boundary>) -> u8 {
+    match boundary {
+        Some(crate::workflow::soma::profile::Boundary::Read) => 1,
+        Some(crate::workflow::soma::profile::Boundary::Write) => 2,
+        _ => 0,
+    }
+}
+
+/// Mirrors SOMA's published `rank_process` ordering (none &lt; allow &lt; deny).
+fn process_boundary_rank(
+    boundary: Option<crate::workflow::soma::profile::ProcessBoundary>,
+) -> u8 {
+    use crate::workflow::soma::profile::ProcessBoundary;
+    match boundary {
+        None | Some(ProcessBoundary::None) => 0,
+        Some(ProcessBoundary::Allow) => 1,
+        Some(ProcessBoundary::Deny) => 2,
     }
 }
 
@@ -634,7 +803,7 @@ impl RouteEvidenceV1 {
         Ok(self)
     }
 
-    fn try_compute_digest(&self) -> anyhow::Result<String> {
+    pub fn try_compute_digest(&self) -> anyhow::Result<String> {
         let mut value = serde_json::to_value(self).context("route evidence serializes")?;
         if let Some(obj) = value.as_object_mut() {
             obj.remove("contentDigest");
@@ -802,7 +971,7 @@ impl EffectiveExecutionSnapshotV1 {
         Ok(self)
     }
 
-    fn try_compute_digest(&self) -> anyhow::Result<String> {
+    pub fn try_compute_digest(&self) -> anyhow::Result<String> {
         let mut value = serde_json::to_value(self).context("execution snapshot serializes")?;
         if let Some(obj) = value.as_object_mut() {
             obj.remove("contentDigest");
@@ -1282,6 +1451,16 @@ fn evaluate_candidate(
         }
     }
     effective_capabilities.retain(|capability| !decision.omissions.contains(capability));
+    verify_effective_invocation_capabilities(
+        &declaration.claimed_capabilities,
+        &decision.omissions,
+        &effective_capabilities,
+    )
+    .map_err(|error| {
+        vec![format!(
+            "effective invocation capability invariant failed: {error}"
+        )]
+    })?;
 
     // Required coverage is a SOMA decision fact, not a harness claim.
     for required in &request.requirements.required_capabilities {

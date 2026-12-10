@@ -553,6 +553,34 @@ pub async fn dispatch_resolved_route(
             "refreshed decision semantics drifted from the sealed decision evidence".to_string(),
         ));
     }
+    // The complete effective profile must be identical, field for field, and
+    // its invocation capabilities must be exactly the claimed capabilities
+    // minus the exact decision omissions.
+    if refreshed.snapshot.effective_profile != snapshot.effective_profile {
+        return Err(RoutedDispatchFailure::refused(
+            "refreshed effective execution profile drifted from the sealed profile".to_string(),
+        ));
+    }
+    crate::workflow::route_resolution::verify_effective_invocation_capabilities(
+        &declaration.claimed_capabilities,
+        &refreshed.evidence.decision_evidence.omissions,
+        &refreshed.snapshot.effective_profile.effective.capabilities,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "refreshed effective invocation capabilities are invalid: {error}"
+        ))
+    })?;
+    crate::workflow::route_resolution::verify_effective_invocation_capabilities(
+        &declaration.claimed_capabilities,
+        &req.resolution.evidence.decision_evidence.omissions,
+        &snapshot.effective_profile.effective.capabilities,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "sealed effective invocation capabilities are invalid: {error}"
+        ))
+    })?;
     if refreshed.snapshot.requirements_digest != snapshot.requirements_digest
         || refreshed.snapshot.capability_set_digest != snapshot.capability_set_digest
         || refreshed.snapshot.declaration_digest != snapshot.declaration_digest
