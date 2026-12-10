@@ -1026,6 +1026,9 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "stepClaim": "unclaimed",
         "terminalEvidence": null,
         "compatibility": null,
+        "negotiatedEffectClasses": null,
+        "coveredCapabilities": null,
+        "invocationPermit": null,
         "resumeAuthority": "equal",
         "protocolCheckpointDigest": null,
         "continuationDigest": null,
@@ -1225,6 +1228,12 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "requirementsDigest": decision.requirements_digest,
         "capabilitySetDigest": decision.capability_set_digest,
     });
+    // The negotiated effect classes are a SPEC 007 result; the invocation
+    // permit is the separate capability the runner authorizes. Never conflate
+    // "the adapter can perform process-exec" with "this call is permitted".
+    result["negotiatedEffectClasses"] = json!(declaration.capabilities.effect_classes.clone());
+    result["coveredCapabilities"] = json!(decision.capabilities_covered);
+    result["invocationPermit"] = json!(PROTOCOL_BRIDGE_CAPABILITY);
     if decision.status != CompatDecisionStatus::Compatible {
         let codes: Vec<String> = decision
             .diagnostics
@@ -1722,6 +1731,15 @@ fn cross_process_continuation_native_to_protocol() {
         Some("Compatible"),
         "SPEC 007 must accept the actual protocol declaration"
     );
+    assert_eq!(b["invocationPermit"], PROTOCOL_BRIDGE_CAPABILITY);
+    assert!(
+        b["negotiatedEffectClasses"]
+            .as_array()
+            .expect("effect classes recorded")
+            .iter()
+            .any(|c| c.as_str() == Some("process-exec")),
+        "the negotiated effect class is recorded separately from the permit"
+    );
 
     let b_pid = b["pid"].as_u64().expect("worker B pid");
     assert_ne!(
@@ -2024,6 +2042,59 @@ fn adversarial_09b_forged_native_checkpoint_revision_refuses() {
     assert_eq!(b["outcome"], "corrupted-checkpoint", "{b}");
     assert_eq!(b["adapterExecutions"], 0);
     assert_eq!(marker_lines(&sandbox.marker()), 0);
+}
+
+#[test]
+fn adversarial_09c_missing_checkpoint_refuses_before_any_effect() {
+    let sandbox = Sandbox::new();
+    let ghost = sandbox.root().join("does-not-exist.json");
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(ENV_CHECKPOINT, ghost.to_string_lossy().into_owned())],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "missing-checkpoint", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&sandbox.marker()), 0);
+}
+
+#[test]
+fn adversarial_09d_corrupted_checkpoint_refuses_before_any_effect() {
+    let (sandbox, _a) = completed_handoff();
+    let bytes = std::fs::read(sandbox.checkpoint_path()).expect("handoff bytes");
+    let corrupted = sandbox.checkpoint_dir().join("corrupted_handoff.json");
+    std::fs::write(&corrupted, &bytes[..bytes.len() / 2]).expect("write torn handoff");
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(ENV_CHECKPOINT, corrupted.to_string_lossy().into_owned())],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "corrupted-checkpoint", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&sandbox.marker()), 0);
+}
+
+#[test]
+fn adversarial_09e_missing_artifact_refuses_before_claim() {
+    let (sandbox, a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let artifact = sandbox
+        .checkpoint_dir()
+        .join("artifacts")
+        .join(a["artifactDigest"].as_str().expect("artifact digest"));
+    assert!(artifact.exists());
+    std::fs::remove_file(&artifact).expect("remove artifact blob");
+    let (code, b) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "artifact-mismatch", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&sandbox.marker()), 0);
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none(),
+        "a missing artifact must not consume the durable claim"
+    );
 }
 
 #[test]
