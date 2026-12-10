@@ -84,8 +84,9 @@ mod continuation;
 use common::task_execution::{git, stage_source_repository};
 use continuation::{
     ClaimOutcome, check_authority_narrowing, claim_entry, claim_key,
-    create_and_validate_remap_root, mark_executing, record_completed, record_failed,
-    resolve_within_allowed, try_claim, verify_journal_entry_digest,
+    create_and_validate_remap_root, create_and_validate_remap_root_with_hook, mark_executing,
+    record_completed, record_failed, resolve_within_allowed, try_claim,
+    verify_journal_entry_digest,
 };
 
 // ---------------------------------------------------------------------------
@@ -421,6 +422,8 @@ const OUTCOME_EVIDENCE_FILE: &str = "evidence/slice_b_harness_outcome.json";
 const JOURNAL_EVIDENCE_FILE: &str = "evidence/slice_b_journal_entry.json";
 const PROTOCOL_CHECKPOINT_EVIDENCE_FILE: &str = "evidence/slice_b_protocol_checkpoint.json";
 const CONTINUATION_EVIDENCE_FILE: &str = "evidence/slice_b_continuation.json";
+const WORKSPACE_MANIFEST_EVIDENCE_FILE: &str = "evidence/slice_b_workspace_manifest.json";
+const WORKSPACE_REF_EVIDENCE_FILE: &str = "evidence/slice_b_workspace_ref.json";
 const EVIDENCE_BUNDLE_FILE: &str = "slice_b_evidence_bundle.json";
 const FAILURE_EVIDENCE_FILE: &str = "slice_b_failure_evidence.json";
 
@@ -440,6 +443,8 @@ const ENV_WORKER_MODE: &str = "PROMETHEOS_SLICE_B_PROTOCOL_MODE";
 const ENV_PROTOCOL_EXE: &str = "PROMETHEOS_SLICE_B_PROTOCOL_EXE";
 const ENV_SWAP_REMAP: &str = "PROMETHEOS_SLICE_B_SWAP_REMAP";
 const ENV_SWAP_TARGET: &str = "PROMETHEOS_SLICE_B_SWAP_TARGET";
+const ENV_RACE_INJECT: &str = "PROMETHEOS_SLICE_B_RACE_INJECT";
+const ENV_RACE_TARGET: &str = "PROMETHEOS_SLICE_B_RACE_TARGET";
 const ENV_CHILD_HANG: &str = "PROMETHEOS_SLICE_B_CHILD_HANG";
 const ROLE_A: &str = "worker-a";
 const ROLE_B: &str = "worker-b";
@@ -759,8 +764,10 @@ fn build_after_state(
     outcome_digest: &str,
     artifacts: &[EvidenceArtifact],
     started_at: &str,
+    accepted_authority: &AuthoritySnapshot,
 ) -> PortableWorkState {
     let t = now_iso();
+    let recorded_level = before.authority.authority;
     let mut after = before.clone();
     for step in after.steps.iter_mut() {
         if step.step_id == STEP2 {
@@ -772,8 +779,16 @@ fn build_after_state(
             step.notes.push(format!(
                 "completed by worker B through {PROTOCOL_HARNESS_ID}@{PROTOCOL_REVISION}"
             ));
+            step.notes.push(format!(
+                "authority recorded {recorded_level:?}, accepted {accepted:?} (accepted is effective)",
+                accepted = accepted_authority.authority
+            ));
         }
     }
+    // The accepted resumed snapshot becomes the effective authority. The
+    // original broader snapshot remains preserved in A's untouched handoff
+    // (history), never as effective authority here.
+    after.authority = accepted_authority.clone();
     after.updated_at = t.clone();
     after.work.updated_at = t.clone();
     after.execution_history.push(ExecutionProvenance {
@@ -817,7 +832,7 @@ fn verify_terminal_evidence(
     checkpoint_dir: &Path,
     handoff: &SliceBHandoff,
     terminal: &str,
-) -> anyhow::Result<SliceBEvidenceBundle> {
+) -> anyhow::Result<(SliceBEvidenceBundle, PortableWorkState)> {
     let claimed = terminal
         .strip_prefix("outcome:completed:")
         .ok_or_else(|| anyhow::anyhow!("terminal claim is not a completed outcome: {terminal}"))?;
@@ -882,7 +897,37 @@ fn verify_terminal_evidence(
             artifact.path
         );
     }
-    Ok(bundle)
+    // The replacement workspace provenance must verify mutually: the ref
+    // authenticates the manifest and both agree with the handoff's logical
+    // workspace and pinned revision (no physical path is involved).
+    let persisted_manifest: WorkspaceManifestV1 = serde_json::from_slice(&std::fs::read(
+        checkpoint_dir.join(WORKSPACE_MANIFEST_EVIDENCE_FILE),
+    )?)?;
+    let persisted_ref: WorkspaceRefV1 = serde_json::from_slice(&std::fs::read(
+        checkpoint_dir.join(WORKSPACE_REF_EVIDENCE_FILE),
+    )?)?;
+    persisted_ref.verify_manifest_attestation(&persisted_manifest)?;
+    anyhow::ensure!(
+        persisted_manifest.workspace_id == handoff.workspace_remap.workspace_id,
+        "replacement workspace names a different logical workspace"
+    );
+    anyhow::ensure!(
+        persisted_manifest.base_revision == handoff.workspace_remap.allowed_head_revision,
+        "replacement workspace is not pinned at the handoff revision"
+    );
+    anyhow::ensure!(
+        persisted_ref.head_revision.as_deref() == Some(persisted_manifest.base_revision.as_str()),
+        "replacement workspace ref does not carry the acquired revision"
+    );
+    anyhow::ensure!(
+        persisted_manifest.repo_identity == handoff.workspace_manifest.repo_identity,
+        "replacement workspace names a different repository identity"
+    );
+    // A replay must never re-import an after-state that regains authority the
+    // handoff did not have.
+    check_authority_narrowing(&handoff.portable_state.authority, &after.authority)
+        .map_err(|error| anyhow::anyhow!("after-state authority widens the handoff: {error:#}"))?;
+    Ok((bundle, after))
 }
 
 fn build_portable_state(
@@ -1012,8 +1057,8 @@ fn build_portable_state(
                 ".github/".to_string(),
             ],
             allow_dependency_changes: false,
-            max_files_changed: Some(0),
-            max_lines_changed: Some(0),
+            max_files_changed: Some(1),
+            max_lines_changed: Some(4),
             policy_digest: Some(sha256_hex(b"lite.continuation.slice-b.policy.v1")),
         },
         execution_history: vec![ExecutionProvenance {
@@ -1352,6 +1397,156 @@ fn refusal(mut result: Value, outcome: &str, diagnostics: Vec<String>) -> (i32, 
     (3, result)
 }
 
+/// Whether a repository-relative `path` lies under an authority `pattern`.
+/// Patterns are the existing path forms (`src/bucket.rs`, `docs/**`,
+/// `Cargo.toml`); `**` is a suffix wildcard.
+fn path_pattern_covers(pattern: &str, path: &str) -> bool {
+    let pattern = pattern.replace('\\', "/");
+    let path = path.replace('\\', "/");
+    let prefix = pattern
+        .trim_end_matches("/**")
+        .trim_end_matches('*')
+        .trim_end_matches('/');
+    prefix.is_empty() || path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+/// Every non-scope restriction the resumed operation must satisfy BEFORE any
+/// effect. Fields the existing NodeRunner policy gate does not enforce are
+/// checked here and refuse closed instead of being silently dropped.
+fn authority_envelope_check(authority: &AuthoritySnapshot, artifact: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !authority.allowed_paths.is_empty(),
+        "authority allows no path; a process-exec step cannot be bounded"
+    );
+    let policy_digest = authority
+        .policy_digest
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("authority carries no policy digest"))?;
+    anyhow::ensure!(
+        policy_digest.len() == 64
+            && policy_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "authority policy digest is not a lowercase SHA-256"
+    );
+    anyhow::ensure!(
+        authority
+            .allowed_paths
+            .iter()
+            .any(|p| path_pattern_covers(p, artifact)),
+        "artifact {artifact:?} is outside allowed_paths {:?}",
+        authority.allowed_paths
+    );
+    for allowed in &authority.allowed_paths {
+        for forbidden in &authority.forbidden_paths {
+            anyhow::ensure!(
+                !path_pattern_covers(forbidden, allowed),
+                "allowed path {allowed:?} is forbidden by {forbidden:?}"
+            );
+        }
+    }
+    if !authority.allow_dependency_changes {
+        for dependency in ["Cargo.toml", "Cargo.lock"] {
+            anyhow::ensure!(
+                !authority
+                    .allowed_paths
+                    .iter()
+                    .any(|p| path_pattern_covers(p, dependency)),
+                "dependency file {dependency} is allowed while dependency changes are forbidden"
+            );
+            anyhow::ensure!(
+                authority
+                    .forbidden_paths
+                    .iter()
+                    .any(|f| path_pattern_covers(f, dependency)),
+                "dependency changes are forbidden but {dependency} is not forbidden"
+            );
+        }
+    }
+    if let Some(max_files) = authority.max_files_changed {
+        anyhow::ensure!(
+            authority.allowed_paths.len() <= max_files,
+            "{} allowed paths exceed max_files_changed {max_files}",
+            authority.allowed_paths.len()
+        );
+    }
+    // max_lines_changed is enforced against the actual post-effect workspace
+    // diff; there is no honest pre-effect measurement of it.
+    Ok(())
+}
+
+/// Post-effect enforcement of the accepted authority against the actual
+/// workspace: changed paths, file count, line count and dependency changes.
+fn verify_workspace_within_authority(
+    worktree: &Path,
+    base_revision: &str,
+    authority: &AuthoritySnapshot,
+) -> anyhow::Result<()> {
+    let status = git(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .map_err(|e| anyhow::anyhow!("workspace status unreadable: {e}"))?;
+    let changed: Vec<String> = status
+        .lines()
+        .filter(|line| line.len() > 3)
+        .map(|line| line[3..].trim().trim_matches('"').replace('\\', "/"))
+        .filter(|path| path != TEST_MARKER_CONTROL && path != TEST_MARKER_EFFECTS)
+        .collect();
+    for path in &changed {
+        anyhow::ensure!(
+            authority
+                .allowed_paths
+                .iter()
+                .any(|allowed| path_pattern_covers(allowed, path)),
+            "changed path {path:?} is outside allowed_paths"
+        );
+        anyhow::ensure!(
+            !authority
+                .forbidden_paths
+                .iter()
+                .any(|forbidden| path_pattern_covers(forbidden, path)),
+            "changed path {path:?} is forbidden"
+        );
+    }
+    if let Some(max_files) = authority.max_files_changed {
+        anyhow::ensure!(
+            changed.len() <= max_files,
+            "{} files changed exceed max_files_changed {max_files}",
+            changed.len()
+        );
+    }
+    if !authority.allow_dependency_changes {
+        for path in &changed {
+            for dependency in ["Cargo.toml", "Cargo.lock"] {
+                anyhow::ensure!(
+                    !path_pattern_covers(dependency, path),
+                    "dependency file {path:?} changed without authorization"
+                );
+            }
+        }
+    }
+    let numstat = git(worktree, &["diff", "--numstat", base_revision])
+        .map_err(|e| anyhow::anyhow!("workspace diff unreadable: {e}"))?;
+    let lines_changed: usize = numstat
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let _path = fields.next()?;
+            let added = fields.next()?.parse::<usize>().ok()?;
+            let deleted = fields.next()?.parse::<usize>().ok()?;
+            Some(added + deleted)
+        })
+        .sum();
+    if let Some(max_lines) = authority.max_lines_changed {
+        anyhow::ensure!(
+            lines_changed <= max_lines,
+            "{lines_changed} lines changed exceed max_lines_changed {max_lines}"
+        );
+    }
+    Ok(())
+}
+
 /// Capabilities the effective authority may invoke. A real process-exec
 /// effect requires apply-capable authority (`Assist`/`Execute`); `Review` and
 /// `Propose` receive none.
@@ -1516,6 +1711,9 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "workspaceRoot": null,
         "workspaceRevision": null,
         "workspaceManifestDigest": null,
+        "workspaceRefDigest": null,
+        "raceSubstituted": null,
+        "raceMovedPath": null,
         "stepClaim": "unclaimed",
         "terminalEvidence": null,
         "compatibility": null,
@@ -1532,6 +1730,7 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "afterStateDigest": null,
         "afterStateImported": false,
         "afterStateStep2": null,
+        "afterStateAuthority": null,
         "evidenceBundleDigest": null,
         "markerPath": null,
         "priorFailure": null,
@@ -1693,6 +1892,15 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     } else {
         "equal"
     });
+    // Every non-scope restriction is checked here, before the claim or any
+    // effect; an unenforceable/unsatisfied envelope refuses closed.
+    if let Err(error) = authority_envelope_check(&resume_authority, INSPECTED_FILE) {
+        return Ok(refusal(
+            result,
+            "authority-restriction-unsatisfied",
+            vec![format!("{error:#}")],
+        ));
+    }
     let recorded_level = handoff.portable_state.authority.authority;
     let resumed_level = resume_authority.authority;
     let declared_profile =
@@ -1850,10 +2058,41 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
             ));
         }
     }
-    let remap_root = match create_and_validate_remap_root(
-        &resolved_remap,
-        &handoff.workspace_remap.allowed_root_prefix,
-    ) {
+    let remap_creation = if std::env::var(ENV_RACE_INJECT).as_deref() == Ok("1") {
+        // Deterministic substitution at the real boundary: the hook runs after
+        // the parent is pinned/opened and before the missing component is
+        // created.
+        let target = PathBuf::from(std::env::var(ENV_RACE_TARGET)?);
+        let parent = resolved_remap
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("remap root has no parent"))?
+            .to_path_buf();
+        let moved = parent.with_extension("slice-b-race-moved");
+        let substituted = std::cell::Cell::new(false);
+        let attempt_parent = parent.clone();
+        let attempt_target = target.clone();
+        let creation = create_and_validate_remap_root_with_hook(
+            &resolved_remap,
+            &handoff.workspace_remap.allowed_root_prefix,
+            || {
+                if std::fs::rename(&attempt_parent, &moved).is_ok()
+                    && make_dir_link(&attempt_target, &attempt_parent).is_ok()
+                {
+                    substituted.set(true);
+                }
+            },
+        );
+        result["raceSubstituted"] = json!(substituted.get());
+        result["raceMovedPath"] = json!(moved.to_string_lossy());
+        result["raceLinkPath"] = json!(parent.to_string_lossy());
+        creation
+    } else {
+        create_and_validate_remap_root(
+            &resolved_remap,
+            &handoff.workspace_remap.allowed_root_prefix,
+        )
+    };
+    let remap_root = match remap_creation {
         Ok(path) => path,
         Err(error) => {
             return Ok(refusal(
@@ -1878,7 +2117,7 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
                 )),
             };
             match verified {
-                Ok(bundle) => {
+                Ok((bundle, after)) => {
                     result["outcome"] = json!("already-complete");
                     result["stepClaim"] = json!("already-complete");
                     result["effectClass"] = json!("durable-completed");
@@ -1888,6 +2127,7 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
                     result["workspaceCreated"] = json!(false);
                     result["afterStateImported"] = json!(true);
                     result["afterStateStep2"] = json!("completed");
+                    result["afterStateAuthority"] = json!(after.authority.authority.to_string());
                     result["afterStateDigest"] = json!(bundle.after_state_digest);
                     result["evidenceBundleDigest"] = json!(bundle.bundle_digest);
                     result["terminalEvidence"] = json!(terminal);
@@ -2056,8 +2296,13 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     }
     result["workspaceCreated"] = json!(true);
     result["workspaceRoot"] = json!(worktree_root.to_string_lossy());
-    result["workspaceRevision"] = json!(acquired.revision);
+    result["workspaceRevision"] = json!(acquired.revision.clone());
     result["workspaceManifestDigest"] = json!(manifest_b.compute_digest());
+    // The replacement workspace's own portable reference, attested against
+    // the manifest that was actually acquired.
+    let mut workspace_ref_b = manifest_b.to_reference();
+    workspace_ref_b.head_revision = Some(acquired.revision.clone());
+    workspace_ref_b.verify_manifest_attestation(&manifest_b)?;
 
     // ---- 10. The durable artifact must be intact in the fresh workspace. ----
     let workspace_file = std::fs::read(worktree_root.join(INSPECTED_FILE))?;
@@ -2185,6 +2430,39 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "the pending step did not consume the durable artifact digest"
     );
 
+    // Post-effect enforcement of the accepted authority against the ACTUAL
+    // workspace (the child has already run, so a violation is uncertain).
+    if let Err(error) = verify_workspace_within_authority(
+        &worktree_root,
+        &handoff.workspace_remap.allowed_head_revision,
+        &resume_authority,
+    ) {
+        let failure = write_failure_evidence(
+            &inputs.checkpoint_dir,
+            &handoff,
+            "post-start-uncertain",
+            child_executions,
+            adapter_executions,
+            runner.journal().len(),
+            &format!("{error:#}"),
+        )?;
+        record_failed(
+            &inputs.source,
+            &key,
+            &run_id,
+            &format!(
+                "post-start-uncertain:{child_executions}:{}",
+                failure.evidence_digest
+            ),
+        )?;
+        result["outcome"] = json!("authority-post-effect-violation");
+        result["effectClass"] = json!("child-executed-response-rejected");
+        result["effectOutcomeUncertain"] = json!(true);
+        result["priorFailure"] = serde_json::to_value(&failure)?;
+        result["diagnostics"] = json!([format!("{error:#}")]);
+        return Ok((3, result));
+    }
+
     if std::env::var(ENV_CRASH_AFTER_ADAPTER).as_deref() == Ok("1") {
         // Effect happened, durable commit did not: the honest state is an
         // uncertain outcome, never a completed one.
@@ -2232,6 +2510,16 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
             CONTINUATION_EVIDENCE_FILE,
             serde_json::to_value(&continuation)?,
         ),
+        (
+            "workspace-manifest",
+            WORKSPACE_MANIFEST_EVIDENCE_FILE,
+            serde_json::to_value(&manifest_b)?,
+        ),
+        (
+            "workspace-ref",
+            WORKSPACE_REF_EVIDENCE_FILE,
+            serde_json::to_value(&workspace_ref_b)?,
+        ),
     ] {
         let digest = write_evidence_document(&inputs.checkpoint_dir, relative, &value)?;
         artifacts.push(EvidenceArtifact {
@@ -2245,12 +2533,25 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         .find(|artifact| artifact.kind == "harness-outcome")
         .map(|artifact| artifact.digest.clone())
         .ok_or_else(|| anyhow::anyhow!("persisted outcome evidence is missing"))?;
+    result["workspaceRefDigest"] = json!(
+        artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "workspace-ref")
+            .map(|artifact| artifact.digest.clone())
+    );
     let after = build_after_state(
         &handoff.portable_state,
         &outcome_digest,
         &artifacts,
         &started_at,
+        &resume_authority,
     );
+    anyhow::ensure!(
+        after.authority == resume_authority,
+        "after-state authority is not the accepted resumed authority"
+    );
+    check_authority_narrowing(&handoff.portable_state.authority, &after.authority)
+        .map_err(|error| anyhow::anyhow!("after-state authority widens the handoff: {error:#}"))?;
     let after_digest = portable_state::state_digest(&after)?;
     anyhow::ensure!(
         after_digest != handoff.portable_state_digest,
@@ -2602,6 +2903,11 @@ fn cross_process_continuation_native_to_protocol() {
     );
     assert_eq!(b["afterStateDigest"], json!(after_digest.clone()));
     assert_eq!(after.repository.local_path, None);
+    assert_eq!(
+        after.authority, handoff.portable_state.authority,
+        "equal-authority continuation persists the accepted (equal) snapshot"
+    );
+    assert_eq!(after.authority.authority, AuthorityLevel::Execute);
     for step in [STEP1, STEP2] {
         assert!(
             after
@@ -2666,6 +2972,7 @@ fn cross_process_continuation_native_to_protocol() {
         "a fresh process re-imports the durable after-state"
     );
     assert_eq!(b2["afterStateStep2"], "completed");
+    assert_eq!(b2["afterStateAuthority"], "execute");
     assert_eq!(b2["evidenceBundleDigest"], b["evidenceBundleDigest"]);
     assert_eq!(
         marker_lines(&remap_marker(&sandbox)),
@@ -3269,6 +3576,123 @@ fn authority_downgrade_refuses_before_child() {
     );
 }
 
+/// An empty allowed-path set is a valid narrowing but leaves the process-exec
+/// step unbounded: refuse before the claim and before any child.
+#[test]
+fn authority_allowed_paths_restriction_refuses_before_child() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut narrowed = handoff.portable_state.authority.clone();
+    narrowed.allowed_paths.clear();
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(
+            ENV_RESUME_AUTHORITY,
+            serde_json::to_string(&narrowed).unwrap(),
+        )],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "authority-restriction-unsatisfied", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(b["childExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none()
+    );
+}
+
+/// A zero file budget cannot cover the one allowed path: refuse before the
+/// claim and before any child.
+#[test]
+fn authority_file_budget_restriction_refuses_before_child() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut narrowed = handoff.portable_state.authority.clone();
+    narrowed.max_files_changed = Some(0);
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(
+            ENV_RESUME_AUTHORITY,
+            serde_json::to_string(&narrowed).unwrap(),
+        )],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "authority-restriction-unsatisfied", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(b["childExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none()
+    );
+}
+
+/// The dependency restriction is bound: a successful continuation under
+/// `allow_dependency_changes=false` leaves both dependency files at the pinned
+/// revision and keeps the restriction in the persisted after-state.
+#[test]
+fn authority_dependency_restriction_is_preserved() {
+    let (sandbox, _a, _b) = completed_continuation();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let after_text = std::fs::read_to_string(sandbox.checkpoint_dir().join(AFTER_STATE_FILE))
+        .expect("after-state");
+    let after = portable_state::from_json(&after_text).expect("after-state imports");
+    assert!(!after.authority.allow_dependency_changes);
+    assert!(!handoff.portable_state.authority.allow_dependency_changes);
+    let status = git(
+        &remap_workspace_root(&sandbox),
+        &["status", "--porcelain", "--", "Cargo.toml", "Cargo.lock"],
+    )
+    .expect("dependency status");
+    assert!(status.is_empty(), "dependency files changed: {status}");
+}
+
+/// Execute -> Assist is a VALID narrowing that still permits the bounded
+/// effect; the after-state must persist Assist, never the original Execute.
+#[test]
+fn authority_assist_continuation_persists_narrowed_authority() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut narrowed = handoff.portable_state.authority.clone();
+    narrowed.authority = AuthorityLevel::Assist;
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(
+            ENV_RESUME_AUTHORITY,
+            serde_json::to_string(&narrowed).unwrap(),
+        )],
+    );
+    assert_eq!(code, 0, "{b}");
+    assert_eq!(b["outcome"], "completed", "{b}");
+    assert_eq!(b["resumeAuthority"], "overridden");
+    assert_eq!(b["afterStateAuthority"], "assist");
+
+    let after_text = std::fs::read_to_string(sandbox.checkpoint_dir().join(AFTER_STATE_FILE))
+        .expect("after-state persisted");
+    let after = portable_state::from_json(&after_text).expect("after-state imports");
+    assert_eq!(
+        after.authority, narrowed,
+        "the accepted snapshot is persisted exactly"
+    );
+    assert_eq!(after.authority.authority, AuthorityLevel::Assist);
+
+    // A later consumer cannot climb back to Execute through the narrowing
+    // contract.
+    let mut regain = after.authority.clone();
+    regain.authority = AuthorityLevel::Execute;
+    assert!(check_authority_narrowing(&after.authority, &regain).is_err());
+
+    // Fresh-process replay imports the after-state and still sees Assist.
+    let (code2, b2) = run_worker_b_to(&sandbox, &[], &sandbox.result_b_second());
+    assert_eq!(code2, 0, "{b2}");
+    assert_eq!(b2["outcome"], "already-complete", "{b2}");
+    assert_eq!(b2["afterStateImported"], true);
+    assert_eq!(b2["afterStateAuthority"], "assist");
+}
+
 /// Control for the downgrade: the existing helper mapping grants the bridge
 /// capability at apply-capable levels and withholds it below them.
 #[test]
@@ -3388,6 +3812,102 @@ fn adversarial_08d_remap_swap_between_validation_and_use_refuses() {
             .is_none()
     );
     remove_dir_link(&sandbox.workspaces_b());
+}
+
+/// Deterministic substitution at the REAL creation boundary: the hook runs
+/// after the parent is pinned/opened and before the first missing component is
+/// created. The outside directory must never receive anything.
+#[test]
+fn remap_creation_boundary_substitution_cannot_escape() {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let outside = tempfile::tempdir().expect("outside");
+    let allowed = sandbox.path().to_string_lossy().into_owned();
+    let requested = sandbox.path().join("workspaces");
+    let resolved = resolve_within_allowed(&requested, &allowed).expect("resolves");
+    let moved = sandbox.path().with_extension("slice-b-race-moved");
+    let substituted = std::cell::Cell::new(false);
+    let outside_path = outside.path().to_path_buf();
+    let result = create_and_validate_remap_root_with_hook(&resolved, &allowed, || {
+        if std::fs::rename(sandbox.path(), &moved).is_ok()
+            && make_dir_link(&outside_path, sandbox.path()).is_ok()
+        {
+            substituted.set(true);
+        }
+    });
+    assert_eq!(
+        std::fs::read_dir(outside.path())
+            .map(|entries| entries.count())
+            .unwrap_or(1),
+        0,
+        "no outside directory, worktree or sentinel may be created"
+    );
+    #[cfg(windows)]
+    {
+        assert!(
+            !substituted.get(),
+            "pinned handles must deny the ancestor substitution"
+        );
+        result.expect("creation succeeds in the authorized root");
+        assert!(requested.is_dir());
+    }
+    #[cfg(unix)]
+    {
+        assert!(substituted.get(), "the pathname swap is actually attempted");
+        assert!(result.is_err(), "the substituted pathname must be refused");
+        std::fs::remove_file(sandbox.path()).expect("remove link");
+        std::fs::rename(&moved, sandbox.path()).expect("restore sandbox");
+    }
+}
+
+/// End-to-end variant of the boundary race inside Worker B. On Windows the
+/// pinned handles deny the substitution and the step runs in the authorized
+/// workspace; on Unix the fd-relative creation cannot be redirected and the
+/// substituted pathname is refused before any claim or child.
+#[test]
+fn adversarial_08e_remap_substitution_at_creation_boundary() {
+    let (sandbox, _a) = completed_handoff();
+    let outside = tempfile::tempdir().expect("outside");
+    // The result document must not live under the swapped path, or writing it
+    // would itself create a file outside the sandbox on the refusal path.
+    let result_dir = tempfile::tempdir().expect("result dir");
+    let result_path = result_dir.path().join("worker_b_result.json");
+    let (code, b) = run_worker_b_to(
+        &sandbox,
+        &[
+            (ENV_RACE_INJECT, "1".to_string()),
+            (
+                ENV_RACE_TARGET,
+                outside.path().to_string_lossy().into_owned(),
+            ),
+        ],
+        &result_path,
+    );
+    assert_eq!(
+        std::fs::read_dir(outside.path())
+            .map(|entries| entries.count())
+            .unwrap_or(1),
+        0,
+        "no outside creation: {b}"
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            b["raceSubstituted"], false,
+            "pinned handles deny the substitution: {b}"
+        );
+        assert_eq!(code, 0, "{b}");
+        assert_eq!(marker_lines(&remap_marker(&sandbox)), 1);
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(b["raceSubstituted"], true, "{b}");
+        assert_eq!(code, 3, "{b}");
+        let moved = PathBuf::from(b["raceMovedPath"].as_str().expect("moved path"));
+        let link = PathBuf::from(b["raceLinkPath"].as_str().expect("link path"));
+        std::fs::remove_file(&link).expect("remove link");
+        std::fs::rename(&moved, &link).expect("restore sandbox");
+        assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    }
 }
 
 /// Crash after the evidence bundle but before the terminal claim: re-entry is
