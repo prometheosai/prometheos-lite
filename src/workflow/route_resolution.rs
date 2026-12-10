@@ -546,6 +546,81 @@ fn check_budget_ceiling(label: &str, effective: &Budgets, ceiling: &Budgets) -> 
     reasons
 }
 
+/// Accept only non-widening compatibility.
+///
+/// Ordinary `Compatible` is accepted only when the decision recorded no
+/// omissions. `CompatibleWithDegradation` is accepted only when the work
+/// contract explicitly permits degradation, the SOMA audit is clean, the
+/// omissions are non-empty, every omission is a declared optional capability,
+/// and no required capability is omitted. Anything else refuses the candidate
+/// before any harness call.
+fn validate_decision_status(
+    decision: &crate::workflow::soma::capability::CompatibilityDecision,
+    requirements: &WorkRequirements,
+) -> Result<(), String> {
+    match decision.status {
+        DecisionStatus::Compatible => {
+            if !decision.omissions.is_empty() {
+                return Err(format!(
+                    "SPEC 007 negotiation returned Compatible with {} recorded omission(s); inconsistent decision refused",
+                    decision.omissions.len()
+                ));
+            }
+        }
+        DecisionStatus::CompatibleWithDegradation => {
+            if !requirements.degradation_permitted {
+                return Err(
+                    "SPEC 007 negotiation requires degradation but the work requirements do not permit it"
+                        .to_string(),
+                );
+            }
+            if decision.omissions.is_empty() {
+                return Err(
+                    "SPEC 007 negotiation returned degraded compatibility without omissions; refused"
+                        .to_string(),
+                );
+            }
+            for omitted in &decision.omissions {
+                if requirements
+                    .required_capabilities
+                    .iter()
+                    .any(|capability| capability == omitted)
+                {
+                    return Err(format!(
+                        "SPEC 007 negotiation omitted required capability {omitted:?}; degradation cannot drop required capabilities"
+                    ));
+                }
+                if !requirements
+                    .optional_capabilities
+                    .iter()
+                    .any(|capability| capability == omitted)
+                {
+                    return Err(format!(
+                        "SPEC 007 negotiation omitted {omitted:?} which is not a declared optional capability"
+                    ));
+                }
+            }
+            let audit = decision.audit();
+            if !audit.is_empty() {
+                let detail = audit
+                    .iter()
+                    .map(|d| format!("{} {}", d.code, d.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!(
+                    "SPEC 007 negotiation degradation decision failed its audit: {detail}"
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "SPEC 007 negotiation status {other:?} does not authorize a route"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn evaluate_candidate(
     candidate: &RouteCandidateV1,
@@ -696,19 +771,12 @@ fn evaluate_candidate(
         substitutions: Vec::new(),
     });
     let decision = match decision {
-        Ok(decision) if decision.status == DecisionStatus::Compatible => decision,
         Ok(decision) => {
-            let detail = decision
-                .diagnostics
-                .iter()
-                .map(|d| format!("{} {}", d.code, d.message))
-                .collect::<Vec<_>>()
-                .join("; ");
-            reasons.push(format!(
-                "SPEC 007 negotiation status {:?}: {detail}",
-                decision.status
-            ));
-            return Err(reasons);
+            if let Err(reason) = validate_decision_status(&decision, request.requirements) {
+                reasons.push(reason);
+                return Err(reasons);
+            }
+            decision
         }
         Err(error) => {
             reasons.push(format!("SPEC 007 negotiation failed closed: {error}"));
@@ -728,11 +796,22 @@ fn evaluate_candidate(
         .canonical_digest()
         .map_err(|error| vec![format!("capability set digest failed: {error}")])?;
 
+    // The effective profile never claims a capability the negotiation omitted.
+    let mut effective_capabilities = declaration.claimed_capabilities.clone();
+    effective_capabilities.retain(|capability| !decision.omissions.contains(capability));
+    for required in &request.requirements.required_capabilities {
+        if !effective_capabilities.contains(required) {
+            return Err(vec![format!(
+                "required capability {required:?} is not covered by the effective profile"
+            )]);
+        }
+    }
+
     Ok(EvaluatedCandidate {
         candidate: candidate.clone(),
         declaration: declaration.clone(),
         declared_capabilities: declaration.declared_capabilities.clone(),
-        effective_capabilities: declaration.claimed_capabilities.clone(),
+        effective_capabilities,
         decision,
         declaration_digest,
         capability_set_digest,
