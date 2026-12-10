@@ -63,6 +63,9 @@ pub struct RoutedAttemptV1 {
     pub decision_digest: String,
     /// Digest of the redacted decision-evidence projection the route was
     /// sealed with. Must equal `RouteEvidenceV1::decision_evidence_digest`.
+    /// `default` keeps archival v1 receipts readable; verification still
+    /// requires a non-empty lower-hex sha256, so old or missing values fail.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decision_evidence_digest: String,
     pub manifest_digest: String,
     /// The idempotency identity of the governed attempt (the step id).

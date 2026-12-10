@@ -464,6 +464,21 @@ async fn authorized_route_executes_exactly_once() {
     assert!(outcome.attempt.journal_entry.prev_entry_digest.is_none());
     assert!(outcome.attempt.journal_entry.detail_digest.len() == 64);
     assert!(outcome.attempt.verify().is_ok());
+
+    // Archival deserialization accepts a v2 attempt whose new digest field is
+    // absent, but verification must refuse the missing digest.
+    let mut archival = serde_json::to_value(&outcome.attempt).expect("attempt serializes");
+    archival
+        .as_object_mut()
+        .unwrap()
+        .remove("decisionEvidenceDigest");
+    let archival: prometheos_lite::workflow::route_dispatch::RoutedAttemptV1 =
+        serde_json::from_value(archival).expect("archival attempt without the field deserializes");
+    assert!(archival.decision_evidence_digest.is_empty());
+    assert!(
+        archival.verify().is_err(),
+        "a v2 attempt missing decisionEvidenceDigest must not verify"
+    );
 }
 
 #[tokio::test]

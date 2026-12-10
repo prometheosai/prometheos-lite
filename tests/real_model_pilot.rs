@@ -1421,6 +1421,32 @@ fn historical_live_pilot_receipt_is_consistent_but_not_policy_compliant() {
 
     let envelope: prometheos_lite::workflow::scenario::LiteTaskRunEvidence =
         serde_json::from_value(receipt["envelope"].clone()).expect("committed envelope parses");
+
+    // Archival compatibility: the historical v1 attempt still parses and keeps
+    // its recorded digest, but verification rejects its unsupported schema.
+    assert_eq!(envelope.attempt.schema_version, "1.0.0");
+    assert!(
+        envelope.attempt.decision_evidence_digest.is_empty(),
+        "a v1 receipt has no decisionEvidenceDigest and must default to empty"
+    );
+    let recorded_attempt_digest = receipt["envelope"]["attempt"]["contentDigest"]
+        .as_str()
+        .expect("recorded attempt content digest");
+    assert_eq!(
+        envelope.attempt.content_digest.as_deref(),
+        Some(recorded_attempt_digest),
+        "the historical attempt digest must remain intact"
+    );
+    let attempt_error = envelope
+        .attempt
+        .verify()
+        .expect_err("a v1.0.0 routed attempt must not verify")
+        .to_string();
+    assert!(
+        attempt_error.contains("unsupported routed attempt schema version"),
+        "verification must reject the unsupported v1.0.0 schema, got: {attempt_error}"
+    );
+
     let provenance = envelope
         .repair
         .model_provenance
