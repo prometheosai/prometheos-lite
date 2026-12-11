@@ -26,7 +26,7 @@ Adopt the abstraction, not the silicon or vendor-specific implementation. Keep l
 
 ## Evidence status and constraints
 
-PROPOSED / NOT RUN. No runtime, code, schema, dependency, infrastructure or governance change is authorized by this ADR. No local benchmark, exact-head verification or independent review has been executed. No claims about actual hardware capacity, throughput or project implementation. No paid infrastructure, cloud fallback without policy approval, deployment, self-approval, direct main push, automatic merge, or bypass of any existing security hold or dependency gate. Source documentation is conceptual evidence, not benchmark evidence. Exact backend revisions and rights/licensing must be qualified before adoption; no external source code copied.
+PROPOSED / NOT RUN (non-normative research). Original research execution: no runtime, code, schema, dependency, infrastructure or governance change is authorized by this ADR, and none was executed; no local benchmark, hardware experiment, inference qualification or implementation was run. The worked numbers below are synthetic documentary examples, not measurements. Subsequent documentary review of this ADR is review of a document only: it does not constitute, and does not upgrade to, hardware qualification, implementation evidence or benchmark evidence. No claims about actual hardware capacity, throughput or project implementation. No paid infrastructure, cloud fallback without policy approval, deployment, self-approval, direct main push, automatic merge, or bypass of any existing security hold or dependency gate. Source documentation is conceptual evidence, not benchmark evidence. Exact backend revisions and rights/licensing must be qualified before adoption; no external source code copied. This ADR references tracking issue #360 without closing or resolving it, and retains the historical observed and reconciliation baselines recorded in the header.
 
 ## Source references (reviewed 2026-11-25)
 
@@ -69,11 +69,11 @@ This section refines the per-pool sentence above. It is a documentary model only
 | Term | Meaning |
 |---|---|
 | Usable capacity `U_b` | Versioned capacity of physical backing `b`, after platform/OS/display reserve. Not total marketed memory. |
-| Active allocation `A_b` | Bytes of converted allocations backed by `b`. Counted once per backing. |
+| Active allocation `A_b` | Bytes of converted allocations backed by `b`, summed over **distinct physical allocations**. Each allocation is identified by its allocation id: several pool views or mappings of one allocation are aliases and count once, while two distinct allocations that share one backing id both count. |
 | Unconverted reservation `R_b` | Bytes held by a reservation that has not converted to an allocation. |
 | New request `N_b` | Bytes requested by this admission. |
 | Required reserve `H_b` | Policy headroom that is never available to requests. |
-| Shared backing `S` | One physical allocation mapped into several pool views (e.g. shared immutable weights). One backing debit, many views. |
+| Shared backing `S` | One physical allocation mapped into several pool views (e.g. shared immutable weights). One allocation debit, many views; views are aliases, not additional allocations. |
 | Pool working set `W_p` | Address-space / working-set limit of pool `p`, if the backend exposes a distinct limit. |
 
 ### Backing constraint (capacity, counted once)
@@ -84,7 +84,7 @@ For every backing `b`:
 A_b + R_b + N_b + H_b <= U_b
 ```
 
-`A_b` counts each allocation once by backing id, even when the same bytes are visible in several pools. Pool views never add a second backing debit.
+`A_b` counts each **distinct physical allocation** once, even when the same allocation is visible in several pools; pool views and other aliases of one allocation never add a second backing debit. A shared backing id alone does not make allocations aliases: distinct allocations backed by the same physical pool are each counted in full, because they consume that pool's capacity independently. Deduplicate by allocation identity and alias relation, not by backing id.
 
 ### Pool constraint (working set)
 
@@ -108,15 +108,17 @@ A conversion that increments `A` without decrementing `R` causes false refusal; 
 
 ### Atomic multi-pool admission
 
-1. Begin one transaction and read the current inventory generation `g` inside it. A snapshot taken before the transaction is insufficient.
+1. Begin one transaction, acquire the inventory lock (row lock, or an isolation level that serializes conflicting writers), and read the current inventory generation `g` inside it. A snapshot taken before the transaction, or an unlocked read, is insufficient.
 2. Build the request over all required pools `P` and backings `B`.
 3. Add `N` to tentative totals.
 4. Check every backing and every required pool constraint with checked arithmetic.
-5. Compare the inventory generation to `g` again before commit; if it changed, refuse and roll back.
-6. If any constraint or generation comparison fails, admit nothing: no ledger mutation.
+5. Commit only through an atomic conditional generation comparison in the same transaction that writes the reservations (compare-and-swap on `generation = g`, e.g. a conditional update, or equivalent serializable/locked isolation). A separate generation read immediately before an unconditional commit is insufficient: a concurrent admission could advance the generation between that read and the write.
+6. If any constraint fails or the conditional generation comparison does not match, admit nothing: no ledger mutation, complete rollback.
 7. Otherwise write all reservation rows in the same transaction with generation `g` and expiry. Either every required pool commits or none does.
-8. Conversion re-reads generation inside its own transaction, compares atomically, and moves `R` to `A`.
+8. Conversion re-reads generation inside its own transaction, compares atomically under the same conditional requirement, and moves `R` to `A`.
 9. Any post-write validation failure rolls back the complete transaction.
+
+Concurrent generation changes therefore serialize with admission or cause refusal with complete rollback: a competing transaction that commits first makes this one's conditional comparison fail (no rows written), while one that commits later observes this transaction's rows and generation. The lock/isolation choice and the conditional write together must guarantee that no reservation is written against a generation it did not validate.
 
 ### Lifecycle and refusal rules
 
@@ -125,14 +127,15 @@ A conversion that increments `A` without decrementing `R` causes false refusal; 
 - Expiry is conservative: an expired reservation stays counted until an explicit reconcile transaction marks it `EXPIRED`; capacity is not reused by id alone.
 - Cancellation before conversion releases `R`; cancellation after conversion does not free `A` until the effect is retired.
 - Converted allocation capacity is released only after verified retirement. A lease expiry or a cancellation request alone never reclaims capacity: it changes intent, not verified state.
-- Release is exactly once by reservation/allocation id plus generation.
+- Release is idempotent in the resource ledger by reservation/allocation id plus generation, and only after verified retirement. Ledger idempotency is a bookkeeping invariant for capacity accounting; it does not prove that backend execution or external effects happened exactly once. Exactly-once effects, if claimed, require the effect owner's own evidence - the ledger can only prevent double-debiting capacity.
 - Overflow: checked add/sub; any overflow refuses admission, never wraps.
-- Duplicate backing: inventory entries with distinct pool ids but one backing id are collapsed for capacity; their capacities are not added.
+- Duplicate backing: inventory entries with distinct pool ids but one backing id are collapsed for capacity; their capacities are not added. This deduplicates capacity only, not distinct allocations: `A_b` still counts every distinct allocation on that backing.
 - Reconciliation: on observed-vs-ledger mismatch, emit a receipt and block new admission until resolved; never silently inflate or deflate.
 
 ### Atomicity negative controls (PROPOSED, NOT_RUN)
 
-- Concurrent inventory change: generation advances between the in-transaction read and commit -> the transaction refuses and writes no rows.
+- Concurrent inventory change: generation advances between the in-transaction read and commit -> the conditional commit fails, the transaction refuses and writes no rows.
+- Read-then-unconditional-write: a plain generation read immediately before an unconditional reservation write is the negative control; the design must not rely on it, because a concurrent admission can interleave between that read and the write.
 - Two competing reservation requests: both observe enough capacity, but their sum does not fit -> exactly one commits; the other receives a typed refusal. They must never both commit.
 - Partial multi-pool commit: one required pool fails -> no reservation row survives in any pool.
 
@@ -151,6 +154,7 @@ All numbers are bytes. None is benchmark or hardware evidence.
 9. Duplicate backing inventory: one device listed as pool X `U=800` and pool Y `U=800`, same backing -> capacity is 800, not 1600. A 1000-byte request must be refused.
 10. Reconciliation mismatch: observed free `100` vs ledger free `300` -> discrepancy receipt and admission block. Observed free `500` vs ledger `300` -> do not silently inflate.
 11. Competing requests: `U=1000, H=100, A=700, R=0`; two requests `N=200`. Each alone: `1000 <= 1000` admits. If both committed: `1200 > 1000`. Atomic admission must commit exactly one and refuse the other.
+12. Distinct allocations versus aliases on one backing: `U=1000, H=100`. Two distinct allocations `X=200` and `Y=300` on backing `b` -> `A_b=500`; deduplicating by backing id to 300 would under-count. A second pool view aliasing `X` (same allocation id) adds 0 -> `A_b` stays 500. Request `N=500`: `500 + 0 + 500 + 100 = 1100 > 1000` REFUSE (oversubscription refused); with `N=400`: `1000 <= 1000` ADMIT.
 
 ## Falsification and acceptance criteria
 
