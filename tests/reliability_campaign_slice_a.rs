@@ -23,6 +23,7 @@
 //! deadline. Evidence is always inspected (files, journal, registry, digests,
 //! counters) — never a canned "it worked" flag.
 
+use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -990,6 +991,7 @@ fn outcome_label(outcome: TaskOutcome) -> &'static str {
 // Campaign D — resource failures (bounded, deterministic, never host-filling)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn powershell_validator(
     assertion: &str,
     expected_exit_code: i32,
@@ -999,6 +1001,24 @@ fn powershell_validator(
         schema_version: "1.0.0".to_string(),
         command: "powershell".to_string(),
         args,
+        expected_exit_code,
+        expected_assertion: assertion.to_string(),
+        expected_file_after_digest: "0".repeat(64),
+        expected_post_run_digest: "0".repeat(64),
+    }
+}
+
+#[cfg(unix)]
+fn native_validator(
+    assertion: &str,
+    expected_exit_code: i32,
+    command: &str,
+    args: &[&str],
+) -> prometheos_lite::workflow::scenario::ValidationPin {
+    prometheos_lite::workflow::scenario::ValidationPin {
+        schema_version: "1.0.0".to_string(),
+        command: command.to_string(),
+        args: args.iter().map(|arg| arg.to_string()).collect(),
         expected_exit_code,
         expected_assertion: assertion.to_string(),
         expected_file_after_digest: "0".repeat(64),
@@ -1098,6 +1118,7 @@ fn campaign_d_enospc_before_atomic_publication_keeps_bytes_intact() {
 fn campaign_d_validator_timeout_is_a_timeout_never_a_success() {
     // A real hanging validator subprocess killed at the deadline.
     let worktree = tempdir();
+    #[cfg(windows)]
     let pins = powershell_validator(
         "fixture: validator must exit 0",
         0,
@@ -1107,6 +1128,8 @@ fn campaign_d_validator_timeout_is_a_timeout_never_a_success() {
             "Start-Sleep -Seconds 60".to_string(),
         ],
     );
+    #[cfg(unix)]
+    let pins = native_validator("fixture: validator must exit 0", 0, "sleep", &["60"]);
     let record = run_validator_with_timeout(
         &pins,
         worktree.path(),
@@ -1116,6 +1139,11 @@ fn campaign_d_validator_timeout_is_a_timeout_never_a_success() {
     assert!(
         record.timed_out,
         "the hanging validator must be classified as timed out"
+    );
+    assert_eq!(
+        record.provenance,
+        prometheos_lite::workflow::scenario::TaskValidatorProvenance::ObservedSubprocess,
+        "the hanging validator must be a genuinely observed subprocess"
     );
     assert_eq!(
         record.exit_code, None,
@@ -1138,6 +1166,7 @@ fn campaign_d_validator_timeout_is_a_timeout_never_a_success() {
 fn campaign_d_validator_output_size_limit_captures_and_digests_without_unbounded_memory() {
     // ~1.5 MB of stdout from a real subprocess, above the 1 MB capture cap.
     let worktree = tempdir();
+    #[cfg(windows)]
     let pins = powershell_validator(
         "fixture: validator output must stay bounded",
         0,
@@ -1146,6 +1175,13 @@ fn campaign_d_validator_output_size_limit_captures_and_digests_without_unbounded
             "-Command".to_string(),
             "[Console]::Out.Write('x' * 1500000)".to_string(),
         ],
+    );
+    #[cfg(unix)]
+    let pins = native_validator(
+        "fixture: validator output must stay bounded",
+        0,
+        "awk",
+        &["BEGIN { for (i=0; i<1500000; i++) printf \"x\" }"],
     );
     let record = run_validator_with_timeout(
         &pins,
@@ -1167,6 +1203,22 @@ fn campaign_d_validator_output_size_limit_captures_and_digests_without_unbounded
     // The digest binds only the captured prefix — it does not claim bytes
     // that never reached the buffer (nothing fabricated).
     assert!(record.output_bytes <= 2_000_000);
+    assert_eq!(
+        record.provenance,
+        prometheos_lite::workflow::scenario::TaskValidatorProvenance::ObservedSubprocess,
+        "the bounded-output fixture must be a genuinely observed subprocess"
+    );
+    assert_eq!(
+        record.output_bytes, 1_500_000,
+        "the native emitter must produce exactly 1,500,000 ASCII x bytes"
+    );
+    let capped_prefix = vec![b'x'; 1_000_000];
+    let expected_capped_digest = format!("{:x}", sha2::Sha256::digest(&capped_prefix));
+    assert_eq!(
+        record.output_digest.as_deref(),
+        Some(expected_capped_digest.as_str()),
+        "the digest must bind exactly the retained 1,000,000-byte prefix"
+    );
 }
 
 #[test]
@@ -1206,6 +1258,7 @@ fn campaign_d_validator_output_digest_never_fabricates_bytes() {
     // Empty-output validator: the pinned sha256 of the empty byte string is a
     // well-known constant; the record must carry exactly that, zero bytes.
     let worktree = tempdir();
+    #[cfg(windows)]
     let pins = powershell_validator(
         "fixture: silent validator",
         0,
@@ -1215,6 +1268,8 @@ fn campaign_d_validator_output_digest_never_fabricates_bytes() {
             "".to_string(),
         ],
     );
+    #[cfg(unix)]
+    let pins = native_validator("fixture: silent validator", 0, "true", &[]);
     let record = run_validator_with_timeout(
         &pins,
         worktree.path(),
@@ -1227,6 +1282,11 @@ fn campaign_d_validator_output_digest_never_fabricates_bytes() {
         record.output_digest.as_deref(),
         Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
         "empty output pins the known empty-input sha256"
+    );
+    assert_eq!(
+        record.provenance,
+        prometheos_lite::workflow::scenario::TaskValidatorProvenance::ObservedSubprocess,
+        "the silent validator must be a genuinely observed subprocess"
     );
 }
 
