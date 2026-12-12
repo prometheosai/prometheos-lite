@@ -23,7 +23,50 @@ use std::io::{Read, Write};
 /// budget so an oversized request fails loudly instead of OOMing the worker.
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
+/// Test-only execution marker channel.
+///
+/// The worker appends its PID to a FIXED file name in its own current
+/// directory, and only when a `.lite-test-marker` control file is present
+/// there. No path comes from the protocol request or the environment, so this
+/// binary has no request-controlled arbitrary-path write surface; in a normal
+/// deployment the control file does not exist and the marker is inert. It runs
+/// at process entry, before stdin is parsed, so a child that starts but sends a
+/// malformed response is still measured as started.
+const TEST_MARKER_CONTROL: &str = ".lite-test-marker";
+const TEST_MARKER_EFFECTS: &str = ".lite-test-effects.log";
+
+fn record_test_marker() {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let Ok(canonical_cwd) = std::fs::canonicalize(&cwd) else {
+        return;
+    };
+    let control = canonical_cwd.join(TEST_MARKER_CONTROL);
+    match std::fs::symlink_metadata(&control) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        _ => return,
+    }
+    let target = canonical_cwd.join(TEST_MARKER_EFFECTS);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => return,
+        Ok(meta) if !meta.is_file() => return,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&target)
+    {
+        let _ = writeln!(file, "{}", std::process::id());
+    }
+}
+
 fn main() {
+    // Measure the real process boundary before any input is trusted.
+    record_test_marker();
     // P1 regression hooks (slice-G repair): argv-selected modes that NEVER
     // read stdin, so the handler's supervised writer faces a truly
     // non-cooperative pipe (unlike input-mode `sleep`, which drains stdin
@@ -159,6 +202,20 @@ fn main() {
         "wrong-id" => {
             let mut r = base_response(&request);
             r["requestId"] = serde_json::json!("forged-request-id");
+            r["status"] = serde_json::json!("ok");
+            r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
+            r
+        }
+        "wrong-correlation" => {
+            let mut r = base_response(&request);
+            r["correlationId"] = serde_json::json!("forged-correlation-id");
+            r["status"] = serde_json::json!("ok");
+            r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
+            r
+        }
+        "wrong-step" => {
+            let mut r = base_response(&request);
+            r["stepId"] = serde_json::json!("forged-step-id");
             r["status"] = serde_json::json!("ok");
             r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
             r
