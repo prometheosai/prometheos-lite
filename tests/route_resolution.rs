@@ -18,7 +18,8 @@ use prometheos_lite::workflow::route_resolution::{
     RouteTrust, RouteWorkspaceBinding, resolve_route,
 };
 use prometheos_lite::workflow::soma::capability::{
-    Identity, RuntimeCapabilitySet, SUPPORTED_CAPABILITY_SCHEMA_VERSION, WorkRequirements,
+    DecisionStatus, Identity, RuntimeCapabilitySet, SUPPORTED_CAPABILITY_SCHEMA_VERSION,
+    WorkRequirements,
 };
 use prometheos_lite::workflow::soma::contracts::{AuthorityProfile, Budgets};
 use prometheos_lite::workflow::soma::profile::{Boundaries, Boundary};
@@ -1369,4 +1370,604 @@ fn refusal_diagnostics_carry_no_authority_secret_material() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// #133 R1: explicit non-widening optional degradation + redacted evidence
+// ---------------------------------------------------------------------------
+
+fn degrading_declaration() -> HarnessDeclarationV1 {
+    let caps = capability_set(
+        "harness-degrade",
+        "degrade-harness",
+        "v1",
+        &["test.capability"],
+        Some(Locality::Local),
+        &[],
+    );
+    HarnessDeclarationV1 {
+        schema_version: HARNESS_SCHEMA_VERSION.to_string(),
+        harness_id: "harness-degrade".to_string(),
+        identity: Identity {
+            name: "degrade-harness".to_string(),
+            revision: "v1".to_string(),
+        },
+        family: HarnessFamily::LocalModel,
+        declared_capabilities: vec![
+            "test.capability".to_string(),
+            "optional.capability".to_string(),
+        ],
+        claimed_capabilities: vec![
+            "test.capability".to_string(),
+            "optional.capability".to_string(),
+        ],
+        capabilities: caps,
+        content_digest: None,
+    }
+    .sealed()
+}
+
+fn degradation_request<'a>(
+    requirements: &'a WorkRequirements,
+    declared: &'a AuthorityProfile,
+    effective: &'a AuthorityProfile,
+) -> RouteResolutionRequest<'a> {
+    degradation_request_at(requirements, declared, effective, "2026-10-22T12:00:00Z")
+}
+
+fn degradation_request_at<'a>(
+    requirements: &'a WorkRequirements,
+    declared: &'a AuthorityProfile,
+    effective: &'a AuthorityProfile,
+    evaluated_at: &str,
+) -> RouteResolutionRequest<'a> {
+    RouteResolutionRequest {
+        route_set_id: "routes-degradation".to_string(),
+        route_set_version: "1.0.0".to_string(),
+        candidates: vec![candidate(
+            "route-degradation",
+            Locality::Local,
+            "harness-degrade",
+            "v1",
+            1,
+        )],
+        pinned_candidate_id: None,
+        requirements,
+        authority_declared: declared,
+        authority_effective: effective,
+        profile: RouteProfile::Standard,
+        evaluated_at: evaluated_at.to_string(),
+        workspace: None,
+    }
+}
+
+fn degraded_evidence() -> prometheos_lite::workflow::route_resolution::RouteEvidenceV1 {
+    let registry = registry(vec![degrading_declaration()]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": true,
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = degradation_request(&reqs, &declared, &effective);
+    resolve_route(&request, &registry)
+        .expect("explicit degradation resolves")
+        .evidence
+}
+
+#[test]
+fn optional_omission_without_degradation_permission_refuses() {
+    let registry = registry(vec![degrading_declaration()]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": false,
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = degradation_request(&reqs, &declared, &effective);
+    assert!(
+        resolve_route(&request, &registry).is_err(),
+        "degradation must be refused when the work contract does not permit it"
+    );
+}
+
+#[test]
+fn optional_omission_with_degradation_permission_resolves() {
+    let registry = registry(vec![degrading_declaration()]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": true,
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = degradation_request(&reqs, &declared, &effective);
+    let resolution = resolve_route(&request, &registry).expect("explicit degradation is accepted");
+    assert_eq!(
+        resolution.evidence.decision_evidence.status,
+        DecisionStatus::CompatibleWithDegradation
+    );
+    assert_eq!(
+        resolution.evidence.decision_evidence.omissions,
+        vec!["optional.capability".to_string()]
+    );
+    assert!(resolution.evidence.decision_evidence.verify().is_ok());
+    assert!(resolution.evidence.verify().is_ok());
+    assert_eq!(
+        resolution.evidence.decision_evidence_digest,
+        resolution
+            .evidence
+            .decision_evidence
+            .content_digest
+            .clone()
+            .unwrap()
+    );
+    assert!(
+        !resolution
+            .snapshot
+            .effective_profile
+            .effective
+            .capabilities
+            .contains(&"optional.capability".to_string()),
+        "the effective profile must not claim an omitted optional capability"
+    );
+}
+
+#[test]
+fn soma_effect_classes_are_not_conflated_with_harness_claimed_capabilities() {
+    let caps = capability_set(
+        "harness-native",
+        "native-harness",
+        "v1",
+        &["process-exec"],
+        Some(Locality::Local),
+        &[],
+    );
+    let declaration = HarnessDeclarationV1 {
+        schema_version: HARNESS_SCHEMA_VERSION.to_string(),
+        harness_id: "harness-native".to_string(),
+        identity: Identity {
+            name: "native-harness".to_string(),
+            revision: "v1".to_string(),
+        },
+        family: HarnessFamily::LocalModel,
+        declared_capabilities: vec!["harness.native.probe".to_string()],
+        claimed_capabilities: vec!["harness.native.probe".to_string()],
+        capabilities: caps,
+        content_digest: None,
+    }
+    .sealed();
+    let registry = registry(vec![declaration]);
+    let reqs = requirements(&["process-exec"]);
+    let declared = authority();
+    let effective = authority();
+    let request = RouteResolutionRequest {
+        route_set_id: "routes-namespace".to_string(),
+        route_set_version: "1.0.0".to_string(),
+        candidates: vec![candidate(
+            "route-namespace",
+            Locality::Local,
+            "harness-native",
+            "v1",
+            1,
+        )],
+        pinned_candidate_id: None,
+        requirements: &reqs,
+        authority_declared: &declared,
+        authority_effective: &effective,
+        profile: RouteProfile::Standard,
+        evaluated_at: "2026-10-22T12:00:00Z".to_string(),
+        workspace: None,
+    };
+    let resolution = resolve_route(&request, &registry)
+        .expect("SOMA coverage is the runtime effect class, not the harness invocation capability");
+    assert!(
+        resolution
+            .evidence
+            .decision_evidence
+            .capabilities_covered
+            .contains(&"process-exec".to_string())
+    );
+}
+
+#[test]
+fn missing_required_capability_refuses_even_with_degradation() {
+    let registry = registry(vec![degrading_declaration()]);
+    let reqs = requirements_with(json!({
+        "requiredCapabilities": ["missing.capability"],
+        "degradationPermitted": true,
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = degradation_request(&reqs, &declared, &effective);
+    assert!(resolve_route(&request, &registry).is_err());
+}
+
+#[test]
+fn degraded_status_with_empty_omissions_fails_verification() {
+    let mut evidence = degraded_evidence().decision_evidence;
+    evidence.omissions.clear();
+    assert!(evidence.verify().is_err());
+}
+
+#[test]
+fn omissions_without_degradation_permission_fail_verification() {
+    let mut evidence = degraded_evidence().decision_evidence;
+    evidence.degradation_permitted = false;
+    assert!(evidence.verify().is_err());
+}
+
+#[test]
+fn required_capability_listed_as_omitted_fails_verification() {
+    let mut evidence = degraded_evidence().decision_evidence;
+    evidence.omissions.push("test.capability".to_string());
+    assert!(evidence.verify().is_err());
+}
+
+#[test]
+fn tampered_status_digest_or_omissions_fail_verification() {
+    let evidence = degraded_evidence().decision_evidence;
+    let mut tampered = evidence.clone();
+    tampered.status = DecisionStatus::Compatible;
+    assert!(tampered.verify().is_err());
+    let mut tampered = evidence.clone();
+    tampered.content_digest = Some("0".repeat(64));
+    assert!(tampered.verify().is_err());
+    let mut tampered = evidence.clone();
+    tampered.omissions.push("not.optional".to_string());
+    assert!(tampered.verify().is_err());
+    let mut tampered = evidence;
+    tampered.schema_version = "0.0.0".to_string();
+    assert!(tampered.verify().is_err());
+}
+
+#[test]
+fn structural_violations_are_rejected_even_with_recomputed_digest() {
+    let evidence = degraded_evidence().decision_evidence;
+    let mut tampered = evidence.clone();
+    tampered.omissions.clear();
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "degraded status with empty omissions must be structurally rejected"
+    );
+    let mut tampered = evidence.clone();
+    tampered.omissions.push("test.capability".to_string());
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "a required capability listed as omitted must be structurally rejected"
+    );
+    let mut tampered = evidence.clone();
+    tampered.decision_schema_version = "0.0.0".to_string();
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "an unsupported SOMA decision schema must be structurally rejected"
+    );
+    let mut tampered = evidence.clone();
+    tampered.declarations[0].digest = "not-a-digest".to_string();
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "invalid declaration provenance must be structurally rejected"
+    );
+    let mut tampered = evidence;
+    let duplicate = tampered.omissions[0].clone();
+    tampered.omissions.push(duplicate);
+    tampered.content_digest = Some(tampered.try_compute_digest().expect("digest"));
+    assert!(
+        tampered.verify().is_err(),
+        "duplicate omissions must be structurally rejected"
+    );
+}
+
+#[test]
+fn degradation_refuses_when_omission_is_not_an_exact_invocation_capability() {
+    let caps = capability_set(
+        "harness-degrade2",
+        "degrade-harness2",
+        "v1",
+        &["test.capability"],
+        Some(Locality::Local),
+        &[],
+    );
+    let declaration = HarnessDeclarationV1 {
+        schema_version: HARNESS_SCHEMA_VERSION.to_string(),
+        harness_id: "harness-degrade2".to_string(),
+        identity: Identity {
+            name: "degrade-harness2".to_string(),
+            revision: "v1".to_string(),
+        },
+        family: HarnessFamily::LocalModel,
+        declared_capabilities: vec!["test.capability".to_string()],
+        claimed_capabilities: vec!["test.capability".to_string()],
+        capabilities: caps,
+        content_digest: None,
+    }
+    .sealed();
+    let registry = registry(vec![declaration]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": true,
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = RouteResolutionRequest {
+        route_set_id: "routes-degradation2".to_string(),
+        route_set_version: "1.0.0".to_string(),
+        candidates: vec![candidate(
+            "route-degradation2",
+            Locality::Local,
+            "harness-degrade2",
+            "v1",
+            1,
+        )],
+        pinned_candidate_id: None,
+        requirements: &reqs,
+        authority_declared: &declared,
+        authority_effective: &effective,
+        profile: RouteProfile::Standard,
+        evaluated_at: "2026-10-22T12:00:00Z".to_string(),
+        workspace: None,
+    };
+    assert!(
+        resolve_route(&request, &registry).is_err(),
+        "an omission that is not an exact invocation capability must refuse degraded routing"
+    );
+}
+
+#[test]
+fn decision_evidence_serializes_no_raw_authority_material() {
+    let evidence = degraded_evidence().decision_evidence;
+    let text = serde_json::to_string(&evidence).expect("decision evidence serializes");
+    for forbidden in [
+        "\"authority\"",
+        "\"declared\"",
+        "\"effective\"",
+        "\"secrets\"",
+        "secret-handle",
+        "\"readableScopes\"",
+        "executionClass",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "redacted decision evidence leaked authority material: {forbidden}"
+        );
+    }
+    assert!(text.contains("authorityDeclaredDigest"));
+    assert!(text.contains("authorityEffectiveDigest"));
+}
+
+fn degraded_evidence_with_freshness() -> prometheos_lite::workflow::route_resolution::RouteEvidenceV1
+{
+    let registry = registry(vec![degrading_declaration()]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": true,
+        "freshness": {
+            "notAfter": "2026-10-23T00:00:00Z",
+            "trustedSources": ["degrade-harness"]
+        }
+    }));
+    let declared = authority();
+    let effective = authority();
+    let request = degradation_request(&reqs, &declared, &effective);
+    resolve_route(&request, &registry)
+        .expect("fresh degraded route resolves")
+        .evidence
+}
+
+fn assert_structural_failure(
+    mut evidence: prometheos_lite::workflow::route_resolution::CompatibilityDecisionEvidenceV1,
+    label: &str,
+) {
+    evidence.content_digest = Some(
+        evidence
+            .try_compute_digest()
+            .expect("recomputed canonical digest"),
+    );
+    assert!(
+        evidence.verify().is_err(),
+        "{label} must fail structurally despite a recomputed digest"
+    );
+}
+
+#[test]
+fn degrading_declaration_is_valid_and_registers() {
+    let declaration = degrading_declaration();
+    let findings = declaration.validate();
+    assert!(
+        findings.is_empty(),
+        "declaration must validate: {findings:?}"
+    );
+    let mut registry = HarnessRegistry::new();
+    registry
+        .register(Box::new(ProbeHarness::new(declaration)))
+        .expect("degrading declaration registers");
+}
+
+#[test]
+fn structural_verification_rejects_semantic_mutations_with_recomputed_digest() {
+    let base = degraded_evidence_with_freshness().decision_evidence;
+    let mut evidence = base.clone();
+    evidence.declarations.clear();
+    assert_structural_failure(evidence, "empty declarations");
+    let mut evidence = base.clone();
+    evidence.declarations[0].digest = "0".repeat(64);
+    assert_structural_failure(evidence, "declaration digest mismatch");
+    let mut evidence = base.clone();
+    evidence.declarations[0].declared_at = "2026-10-23T00:00:00Z".to_string();
+    assert_structural_failure(evidence, "future declaration timestamp");
+    let mut evidence = base.clone();
+    evidence.freshness.as_mut().unwrap().not_after = "2026-10-21T00:00:00Z".to_string();
+    assert_structural_failure(evidence, "expired freshness cutoff");
+    let mut evidence = base.clone();
+    evidence.freshness.as_mut().unwrap().trusted_sources = Some(vec!["other".to_string()]);
+    assert_structural_failure(evidence, "untrusted declaration source");
+    let mut evidence = base.clone();
+    evidence.selected_spec_version = Some("9.9.9".to_string());
+    assert_structural_failure(evidence, "selected spec version absent from declared");
+    let mut evidence = base.clone();
+    evidence.decision_version = "99.0.0".to_string();
+    assert_structural_failure(evidence, "unsupported decision version");
+    let mut evidence = base;
+    evidence.substitution_permitted = true;
+    evidence.substitutions = vec![serde_json::from_value(json!({"from": "a", "to": "b"})).unwrap()];
+    assert_structural_failure(evidence, "substitution without a reason");
+}
+
+#[test]
+fn semantic_digest_is_time_independent_but_tracks_stable_fields() {
+    let registry = registry(vec![degrading_declaration()]);
+    let reqs = requirements_with(json!({
+        "optionalCapabilities": ["optional.capability"],
+        "degradationPermitted": true,
+    }));
+    let declared = authority();
+    let effective = authority();
+    let first = resolve_route(
+        &degradation_request_at(&reqs, &declared, &effective, "2026-10-22T12:00:00Z"),
+        &registry,
+    )
+    .expect("first resolution");
+    let second = resolve_route(
+        &degradation_request_at(&reqs, &declared, &effective, "2026-10-22T12:00:05Z"),
+        &registry,
+    )
+    .expect("second resolution");
+    assert_ne!(
+        first.evidence.decision_digest, second.evidence.decision_digest,
+        "the full decision digest is time-bound"
+    );
+    assert_eq!(
+        first.evidence.decision_evidence.semantic_digest().unwrap(),
+        second.evidence.decision_evidence.semantic_digest().unwrap(),
+        "timestamp-only change must preserve semantic equality"
+    );
+    let mut drifted = first.evidence.decision_evidence.clone();
+    drifted
+        .capabilities_covered
+        .push("drift.capability".to_string());
+    assert_ne!(
+        first.evidence.decision_evidence.semantic_digest().unwrap(),
+        drifted.semantic_digest().unwrap(),
+        "a stable field change must change the semantic digest"
+    );
+}
+
+#[test]
+fn full_source_decision_digest_binds_to_route_evidence() {
+    let evidence = degraded_evidence();
+    assert_eq!(
+        evidence.decision_digest,
+        evidence.decision_evidence.source_decision_digest
+    );
+    assert!(evidence.verify().is_ok());
+}
+
+#[test]
+fn effective_invocation_invariant_rejects_readded_and_removed_capabilities() {
+    use prometheos_lite::workflow::route_resolution::verify_effective_invocation_capabilities;
+    let claimed = vec!["a".to_string(), "b".to_string(), "optional".to_string()];
+    let omissions = vec!["optional".to_string()];
+    assert!(
+        verify_effective_invocation_capabilities(
+            &claimed,
+            &omissions,
+            &["a".to_string(), "b".to_string()]
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_effective_invocation_capabilities(
+            &claimed,
+            &omissions,
+            &["a".to_string(), "b".to_string(), "optional".to_string()]
+        )
+        .is_err(),
+        "re-added omitted capability must be rejected"
+    );
+    assert!(
+        verify_effective_invocation_capabilities(&claimed, &omissions, &["a".to_string()]).is_err(),
+        "removed non-omitted capability must be rejected"
+    );
+}
+
+#[test]
+fn structural_support_checks_reject_semantic_mutations_with_recomputed_digest() {
+    let base = degraded_evidence_with_freshness().decision_evidence;
+    let mut evidence = base.clone();
+    evidence
+        .requirement_constraints
+        .as_mut()
+        .unwrap()
+        .continuity = Some(serde_json::from_value(json!({"resume": true})).unwrap());
+    evidence.capability_support.as_mut().unwrap().resume_support = Some(false);
+    assert_structural_failure(evidence, "missing continuity support");
+
+    let mut evidence = base.clone();
+    evidence
+        .requirement_constraints
+        .as_mut()
+        .unwrap()
+        .require_evidence = Some(true);
+    evidence
+        .capability_support
+        .as_mut()
+        .unwrap()
+        .evidence_attachment = Some(false);
+    assert_structural_failure(evidence, "missing evidence attachment support");
+
+    let mut evidence = base.clone();
+    evidence
+        .requirement_constraints
+        .as_mut()
+        .unwrap()
+        .allowed_execution = Some(vec![
+        prometheos_lite::workflow::soma::capability::Locality::Local,
+    ]);
+    evidence.capability_support.as_mut().unwrap().locality =
+        Some(prometheos_lite::workflow::soma::capability::Locality::Remote);
+    assert_structural_failure(evidence, "locality not permitted");
+
+    let mut evidence = base.clone();
+    evidence.requirement_constraints.as_mut().unwrap().privacy = Some(vec!["p1".to_string()]);
+    evidence
+        .capability_support
+        .as_mut()
+        .unwrap()
+        .privacy_classes = Some(vec![]);
+    assert_structural_failure(evidence, "missing privacy class support");
+
+    let mut evidence = base.clone();
+    evidence
+        .requirement_constraints
+        .as_mut()
+        .unwrap()
+        .adapter_requirements = Some(vec![
+        serde_json::from_value(json!({"family": "x", "minRevision": "v9"})).unwrap(),
+    ]);
+    evidence.selected_adapters = vec![
+        serde_json::from_value(json!({"family": "x", "name": "n", "revision": "v1"})).unwrap(),
+    ];
+    assert_structural_failure(evidence, "adapter revision mismatch");
+
+    let mut evidence = base.clone();
+    evidence
+        .requirement_constraints
+        .as_mut()
+        .unwrap()
+        .hard_limits = Some(budgets_tokens_cost(1000, 0));
+    evidence
+        .capability_support
+        .as_mut()
+        .unwrap()
+        .budget_ceilings = Some(budgets_tokens_cost(10, 0));
+    assert_structural_failure(evidence, "hard limit beyond runtime ceiling");
+
+    let mut evidence = base;
+    evidence.workspace_required =
+        Some(serde_json::from_value(json!({"workspace": "write"})).unwrap());
+    evidence.workspace_declared = None;
+    assert_structural_failure(evidence, "workspace required but undeclared");
 }

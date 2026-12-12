@@ -46,7 +46,7 @@ use crate::workflow::route_resolution::{
 use crate::workflow::soma;
 use crate::workflow::soma::capability::is_rfc3339_z;
 
-pub const ROUTED_ATTEMPT_SCHEMA_VERSION: &str = "1.0.0";
+pub const ROUTED_ATTEMPT_SCHEMA_VERSION: &str = "2.0.0";
 
 /// Sealed, digest-bound record of one resolved route's attempt.
 ///
@@ -61,6 +61,12 @@ pub struct RoutedAttemptV1 {
     pub snapshot_digest: String,
     pub route_evidence_digest: String,
     pub decision_digest: String,
+    /// Digest of the redacted decision-evidence projection the route was
+    /// sealed with. Must equal `RouteEvidenceV1::decision_evidence_digest`.
+    /// `default` keeps archival v1 receipts readable; verification still
+    /// requires a non-empty lower-hex sha256, so old or missing values fail.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decision_evidence_digest: String,
     pub manifest_digest: String,
     /// The idempotency identity of the governed attempt (the step id).
     pub idempotency_key: String,
@@ -112,6 +118,7 @@ impl RoutedAttemptV1 {
             ("snapshotDigest", &self.snapshot_digest),
             ("routeEvidenceDigest", &self.route_evidence_digest),
             ("decisionDigest", &self.decision_digest),
+            ("decisionEvidenceDigest", &self.decision_evidence_digest),
             ("manifestDigest", &self.manifest_digest),
         ] {
             ensure!(is_hex64(value), "{label} is not a lower hex sha256 digest");
@@ -326,6 +333,18 @@ pub async fn dispatch_resolved_route(
             req.original_request.route_set_id, snapshot.route_set_id
         )));
     }
+    // Cross-artifact binding: two independently valid digests do not prove
+    // that the route evidence and the snapshot belong together.
+    crate::workflow::route_resolution::verify_route_evidence_binding(
+        &req.resolution.evidence,
+        &req.resolution.snapshot,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "route evidence and execution snapshot are not mutually bound: {error}"
+        ))
+    })?;
+
     if req.original_request.route_set_version != snapshot.route_set_version {
         return Err(RoutedDispatchFailure::refused(format!(
             "route set version {:?} does not match the sealed snapshot {:?}",
@@ -471,6 +490,125 @@ pub async fn dispatch_resolved_route(
         )));
     }
 
+    // Stable decision semantics must not drift between the sealed resolution
+    // and the refreshed one. The full decision digest includes `evaluatedAt`,
+    // so it is deliberately not compared byte-for-byte across instants; the
+    // semantic digest excludes only that time-bound field. The refreshed
+    // decision's audit is enforced inside `resolve_route` before it returns.
+    if refreshed.evidence.evaluated_at != now {
+        return Err(RoutedDispatchFailure::refused(format!(
+            "refreshed decision evaluatedAt {:?} does not equal the trusted dispatch instant {now:?}",
+            refreshed.evidence.evaluated_at
+        )));
+    }
+    req.resolution
+        .evidence
+        .decision_evidence
+        .verify()
+        .map_err(|error| {
+            RoutedDispatchFailure::refused(format!(
+                "sealed decision evidence does not verify: {error}"
+            ))
+        })?;
+    refreshed
+        .evidence
+        .decision_evidence
+        .verify()
+        .map_err(|error| {
+            RoutedDispatchFailure::refused(format!(
+                "refreshed decision evidence does not verify: {error}"
+            ))
+        })?;
+    if refreshed
+        .evidence
+        .decision_evidence
+        .content_digest
+        .as_deref()
+        != Some(refreshed.evidence.decision_evidence_digest.as_str())
+    {
+        return Err(RoutedDispatchFailure::refused(
+            "refreshed decision evidence digest does not match its projection".to_string(),
+        ));
+    }
+    let sealed_evidence = &req.resolution.evidence.decision_evidence;
+    let refreshed_evidence = &refreshed.evidence.decision_evidence;
+    let sealed_semantic = sealed_evidence.semantic_digest().map_err(|error| {
+        RoutedDispatchFailure::refused(format!("sealed semantic digest failed: {error}"))
+    })?;
+    let refreshed_semantic = refreshed_evidence.semantic_digest().map_err(|error| {
+        RoutedDispatchFailure::refused(format!("refreshed semantic digest failed: {error}"))
+    })?;
+    let stable_semantics_drifted = sealed_semantic != refreshed_semantic
+        || refreshed_evidence.status != sealed_evidence.status
+        || refreshed_evidence.omissions != sealed_evidence.omissions
+        || refreshed_evidence.capabilities_covered != sealed_evidence.capabilities_covered
+        || refreshed_evidence.required_capabilities != sealed_evidence.required_capabilities
+        || refreshed_evidence.optional_capabilities != sealed_evidence.optional_capabilities
+        || refreshed_evidence.selected_adapters != sealed_evidence.selected_adapters
+        || refreshed_evidence.declarations != sealed_evidence.declarations
+        || refreshed_evidence.degradation_permitted != sealed_evidence.degradation_permitted
+        || refreshed_evidence.substitution_permitted != sealed_evidence.substitution_permitted
+        || refreshed_evidence.authority_declared_digest
+            != sealed_evidence.authority_declared_digest
+        || refreshed_evidence.authority_effective_digest
+            != sealed_evidence.authority_effective_digest
+        || refreshed_evidence.requirement_constraints != sealed_evidence.requirement_constraints
+        || refreshed_evidence.workspace_required != sealed_evidence.workspace_required
+        || refreshed_evidence.workspace_declared != sealed_evidence.workspace_declared
+        || refreshed_evidence.diagnostics != sealed_evidence.diagnostics;
+    if stable_semantics_drifted {
+        return Err(RoutedDispatchFailure::refused(
+            "refreshed decision semantics drifted from the sealed decision evidence".to_string(),
+        ));
+    }
+    // The complete effective profile must be identical, field for field, and
+    // its invocation capabilities must be exactly the claimed capabilities
+    // minus the exact decision omissions.
+    if refreshed.snapshot.effective_profile != snapshot.effective_profile {
+        return Err(RoutedDispatchFailure::refused(
+            "refreshed effective execution profile drifted from the sealed profile".to_string(),
+        ));
+    }
+    crate::workflow::route_resolution::verify_effective_invocation_capabilities(
+        &declaration.claimed_capabilities,
+        &refreshed.evidence.decision_evidence.omissions,
+        &refreshed.snapshot.effective_profile.effective.capabilities,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "refreshed effective invocation capabilities are invalid: {error}"
+        ))
+    })?;
+    crate::workflow::route_resolution::verify_effective_invocation_capabilities(
+        &declaration.claimed_capabilities,
+        &req.resolution.evidence.decision_evidence.omissions,
+        &snapshot.effective_profile.effective.capabilities,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "sealed effective invocation capabilities are invalid: {error}"
+        ))
+    })?;
+    if refreshed.snapshot.requirements_digest != snapshot.requirements_digest
+        || refreshed.snapshot.capability_set_digest != snapshot.capability_set_digest
+        || refreshed.snapshot.declaration_digest != snapshot.declaration_digest
+        || refreshed.snapshot.authority_declared_digest != snapshot.authority_declared_digest
+        || refreshed.snapshot.authority_effective_digest != snapshot.authority_effective_digest
+    {
+        return Err(RoutedDispatchFailure::refused(
+            "refreshed snapshot bindings drifted from the sealed snapshot".to_string(),
+        ));
+    }
+    crate::workflow::route_resolution::verify_route_evidence_binding(
+        &refreshed.evidence,
+        &refreshed.snapshot,
+    )
+    .map_err(|error| {
+        RoutedDispatchFailure::refused(format!(
+            "refreshed route evidence and execution snapshot are not mutually bound: {error}"
+        ))
+    })?;
+
     // ---- Workspace re-verification: the route binds an exact workspace
     // manifest; the dispatch must see exactly that manifest.
     match (&req.original_request.workspace, &snapshot.workspace) {
@@ -575,6 +713,7 @@ pub async fn dispatch_resolved_route(
                 },
             )?,
             decision_digest: snapshot.decision_digest.clone(),
+            decision_evidence_digest: req.resolution.evidence.decision_evidence_digest.clone(),
             manifest_digest,
             idempotency_key: step_id,
             harness_id: snapshot.selected.harness_id.clone(),
