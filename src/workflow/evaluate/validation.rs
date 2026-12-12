@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use tokio::io::AsyncReadExt;
@@ -394,6 +395,9 @@ async fn bounded_run(
         .spawn()
         .context("failed to execute validation command")?;
     let pid = child.id();
+    // Coordinate competing termination requests (cancellation vs timeout vs
+    // resource breach) so the child tree is killed exactly once.
+    let terminating = Arc::new(AtomicBool::new(false));
     // OS-enforced memory/CPU caps via a Job Object on Windows (aggregate across the
     // whole process tree). Fail closed: if limits are configured but cannot be
     // applied, the validation must not run unbounded. The job handle is retained
@@ -501,6 +505,8 @@ async fn bounded_run(
         exceeded: Arc<AtomicBool>,
         cap: Option<u64>,
         pid: Option<u32>,
+        terminating: Arc<AtomicBool>,
+        partial: Arc<Mutex<String>>,
     ) -> String {
         let mut stream = stream;
         let mut s = String::new();
@@ -515,13 +521,17 @@ async fn bounded_run(
                             // Stop the workload; the main select observes
                             // `exceeded` once the process tree exits.
                             if let Some(pid) = pid {
-                                kill_child_tree(pid).await;
+                                kill_child_tree(pid, &terminating).await;
                             }
                         }
                     }
                     // Never grow past a hard safety cap regardless of config.
                     if s.len() < 64 * 1024 * 1024 {
                         s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                    if let Ok(mut p) = partial.lock() {
+                        p.clear();
+                        p.push_str(&s);
                     }
                 }
                 Err(_) => break,
@@ -530,15 +540,37 @@ async fn bounded_run(
         s
     }
 
+    let out_partial = Arc::new(Mutex::new(String::new()));
+    let err_partial = Arc::new(Mutex::new(String::new()));
     let out_task = {
         let total = total.clone();
         let exceeded = exceeded.clone();
-        tokio::spawn(read_bounded(stdout, total, exceeded, cap, pid))
+        let terminating = terminating.clone();
+        let partial = out_partial.clone();
+        tokio::spawn(read_bounded(
+            stdout,
+            total,
+            exceeded,
+            cap,
+            pid,
+            terminating,
+            partial,
+        ))
     };
     let err_task = {
         let total = total.clone();
         let exceeded = exceeded.clone();
-        tokio::spawn(read_bounded(stderr, total, exceeded, cap, pid))
+        let terminating = terminating.clone();
+        let partial = err_partial.clone();
+        tokio::spawn(read_bounded(
+            stderr,
+            total,
+            exceeded,
+            cap,
+            pid,
+            terminating,
+            partial,
+        ))
     };
 
     // Race the process exit against cancellation and the wall-clock timeout.
@@ -566,7 +598,7 @@ async fn bounded_run(
         }
         _ = token.cancelled() => {
             if let Some(pid) = pid {
-                kill_child_tree(pid).await;
+                kill_child_tree(pid, &terminating).await;
             }
             Err(Box::new(BoundedRunError::Fatal(anyhow!(
                 "validation cancelled by user request"
@@ -574,7 +606,7 @@ async fn bounded_run(
         }
         _ = maybe_timeout(timeout_arm), if timeout_arm.is_some() => {
             if let Some(pid) = pid {
-                kill_child_tree(pid).await;
+                kill_child_tree(pid, &terminating).await;
             }
             let secs = limits.validation_timeout.map(|d| d.as_secs()).unwrap_or(0);
             Err(Box::new(BoundedRunError::ResourceExceeded(ResourceExceeded {
@@ -590,18 +622,32 @@ async fn bounded_run(
         }
     };
 
-    // Stop the aggregate monitor and collect its verdict.
+    // Stop the aggregate monitor and collect its verdict with a bounded wait.
     monitor_done.store(true, Ordering::SeqCst);
     if let Some(h) = monitor_handle {
-        let _ = h.join();
+        let join = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || h.join()),
+        )
+        .await;
+        if join.is_err() {
+            return Err(Box::new(BoundedRunError::Fatal(anyhow!(
+                "monitor join timeout"
+            ))));
+        }
     }
     let monitor_kind = monitor_kind.load(Ordering::SeqCst);
 
-    // Drain the bounded readers so partial output survives resource breaches and
-    // timeouts (the pipes close once the tree is killed). Diagnostics are
-    // redacted later by the caller before they become persisted evidence.
-    let out = out_task.await.unwrap_or_default();
-    let err = err_task.await.unwrap_or_default();
+    // Drain the bounded readers with a bounded wait so a surviving descendant
+    // cannot hang the run forever. Preserve partial diagnostics on timeout.
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(5), out_task).await {
+        Ok(Ok(s)) => s,
+        _ => out_partial.lock().map(|p| p.clone()).unwrap_or_default(),
+    };
+    let err = match tokio::time::timeout(std::time::Duration::from_secs(5), err_task).await {
+        Ok(Ok(s)) => s,
+        _ => err_partial.lock().map(|p| p.clone()).unwrap_or_default(),
+    };
 
     if monitor_kind != 0 {
         // The aggregate monitor caught a process-tree breach; report it precisely
@@ -1150,7 +1196,12 @@ fn validation_shell_async(command: &str) -> AsyncCommand {
 /// negative pid reaches the shell and every descendant. On windows `taskkill
 /// /T` kills the tree. `kill_on_drop` on the spawned child cleans up the
 /// `Child` handle itself once its waiter task is aborted.
-async fn kill_child_tree(pid: u32) {
+async fn kill_child_tree(pid: u32, terminating: &Arc<AtomicBool>) {
+    if terminating.swap(true, Ordering::SeqCst) {
+        // Already terminating; do not issue a duplicate kill.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        return;
+    }
     #[cfg(unix)]
     {
         // SAFETY: kill with SIGKILL on a process group we just created.
@@ -1160,9 +1211,16 @@ async fn kill_child_tree(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .output();
+        // Authoritative, bounded termination. `terminating` makes this a single
+        // coordinator: the first caller performs the kill, later callers do not
+        // duplicate or skip it.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output(),
+        )
+        .await;
     }
     // Give the OS a brief moment to reap the tree before the caller continues.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2085,6 +2143,45 @@ mod tests {
             rec.resource_kind.as_deref(),
             Some("timeout"),
             "expected timeout resource kind, got: {rec:?}"
+        );
+    }
+
+    // Dispatch 455 RED discriminator (F39): when the bounded wall-clock timeout
+    // fires, the run must preserve the partial stdout already captured from the
+    // validation process instead of discarding it. The bounded reader drain must
+    // fall back to the live partial accumulator on reader-shutdown, and the
+    // timeout verdict must carry those captured diagnostics into the durable
+    // evidence.
+    #[tokio::test]
+    async fn validation_timeout_preserves_partial_stdout() {
+        let (dir, base) = init_test_repo("timeout-partial");
+        let id = "timeout-partial-run";
+        write_proposal(&dir, id, &base, PATCH, &sha256_hex(PATCH.as_bytes()), None);
+        let evidence_dir = dir.join(".prometheos").join("workflow").join(id);
+        std::fs::create_dir_all(&evidence_dir).unwrap();
+        let token = CancellationToken::new();
+        // Emit one line of stdout, then hang until the wall-clock timeout fires.
+        let cmd = if cfg!(windows) {
+            "echo dispatch454-partial & ping -n 31 127.0.0.1 >nul"
+        } else {
+            "echo dispatch454-partial && sleep 30"
+        };
+        let limits = ResourceLimits {
+            validation_timeout: Some(std::time::Duration::from_millis(300)),
+            ..ResourceLimits::default()
+        };
+        let rec = run_isolated_validation(&dir, id, Some(cmd), &evidence_dir, &token, &limits, &[])
+            .await
+            .expect("timeout returns a durable, classified record");
+        assert_eq!(
+            rec.failure_classification.as_deref(),
+            Some(CLASSIFICATION_TIMEOUT),
+            "expected timeout classification, got: {rec:?}"
+        );
+        assert!(
+            rec.stdout_preview.contains("dispatch454-partial"),
+            "timeout must preserve captured partial stdout, got: {:?}",
+            rec.stdout_preview
         );
     }
 

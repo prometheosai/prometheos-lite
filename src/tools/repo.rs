@@ -2198,12 +2198,22 @@ fn unix_verify_plain_directory(handle: &std::fs::File, _path: &Path) -> Result<(
     Ok(())
 }
 
+/// Open the final path component relative to a retained parent descriptor.
+///
+/// `mode` is deliberately `libc::c_uint`, not `libc::mode_t`. `openat` is a C
+/// variadic function: integer arguments narrower than `int` undergo default
+/// argument promotion to `int`/`unsigned int` at the ABI boundary. Rust rejects
+/// passing a narrower type directly (E0617), and `libc::mode_t` is `u16` on
+/// Darwin but `u32` on Linux. Declaring the parameter at the promoted width
+/// keeps the same literal mode values portable on both platforms without a
+/// Linux-only cast, a lint allowance, or any change to open flags, descriptor
+/// anchoring, no-follow, or exclusive-creation semantics.
 #[cfg(unix)]
 fn unix_open_leaf_fd(
     parent: &std::fs::File,
     leaf: &OsStr,
     flags: libc::c_int,
-    mode: libc::mode_t,
+    mode: libc::c_uint,
 ) -> Result<std::fs::File> {
     let name = unix_cseg(leaf)?;
     // Always refuse to follow a symlink at the final component.
@@ -2576,16 +2586,34 @@ mod adversarial_tests {
         // never created). mklink /J handles a nonexistent target.
         let link = repo.join("dangling.txt");
         let absent_target = outside.path().join("never-created-dir");
-        let out = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&absent_target)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            _ => panic!(
-                "reparse point creation not permitted on this host; host cannot produce the required fixture"
-            ),
+        assert!(
+            !absent_target.exists(),
+            "the dangling target must be absent before fixture creation"
+        );
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&absent_target)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                _ => panic!(
+                    "reparse point creation not permitted on this host; host cannot produce the required fixture"
+                ),
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&absent_target, &link)
+                .expect("create dangling symlink fixture");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .expect("inspect dangling symlink")
+                    .file_type()
+                    .is_symlink()
+            );
         }
         assert!(
             std::fs::symlink_metadata(&link).is_ok(),
@@ -3023,6 +3051,85 @@ mod adversarial_tests {
         assert_eq!(
             std::fs::read_to_string(repo.join("a/b/c/file.txt")).unwrap(),
             "owned-nested"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unix variadic-mode portability regressions. These call the corrected real
+// helper, not a re-expression of its logic, and exercise fresh creation,
+// mode policy, exclusive creation and strict no-follow on real files.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(unix, test))]
+mod unix_portability_tests {
+    use super::{unix_open_fresh_leaf_write, unix_open_leaf_fd, walk_dir_chain};
+    use std::ffi::{OsStr, OsString};
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn fresh_unix_creation_succeeds_with_expected_mode_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        let leaf = OsString::from("fresh.txt");
+        let file = unix_open_fresh_leaf_write(base, &[], &leaf).expect("real fresh file creation");
+        let mode = file.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode & 0o111, 0, "created file must not gain execute bits");
+        assert_eq!(
+            mode & 0o600,
+            0o600,
+            "owner read/write must survive the creation policy and umask"
+        );
+
+        // Direct helper call with the preserved 0o666 literal and all flags.
+        let (handles, _parent_leaf) = walk_dir_chain(base, &[]).expect("base handle chain");
+        let parent = handles.last().expect("base handle");
+        let direct = unix_open_leaf_fd(
+            parent,
+            OsStr::new("direct.txt"),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o666,
+        )
+        .expect("direct variadic-mode creation");
+        drop(direct);
+        assert!(base.join("direct.txt").is_file());
+    }
+
+    #[test]
+    fn exclusive_creation_refuses_existing_target_without_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        let leaf = OsString::from("exclusive.txt");
+        let mut first =
+            unix_open_fresh_leaf_write(base, &[], &leaf).expect("first creation succeeds");
+        first.write_all(b"original").expect("write original bytes");
+        drop(first);
+        let second = unix_open_fresh_leaf_write(base, &[], &leaf);
+        assert!(
+            second.is_err(),
+            "exclusive creation must refuse an existing target"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("exclusive.txt")).expect("read back"),
+            "original",
+            "refused creation must not overwrite the target"
+        );
+    }
+
+    #[test]
+    fn nofollow_rejects_unauthorized_symlink_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside-secret.txt");
+        std::fs::write(&outside, "outside").expect("outside target");
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink leaf");
+        let (handles, _parent_leaf) = walk_dir_chain(dir.path(), &[]).expect("base handle chain");
+        let parent = handles.last().expect("base handle");
+        let opened = unix_open_leaf_fd(parent, OsStr::new("link.txt"), libc::O_RDONLY, 0);
+        assert!(
+            opened.is_err(),
+            "no-follow must reject a symlink final component"
         );
     }
 }

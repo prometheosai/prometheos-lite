@@ -132,10 +132,9 @@ fn repair_spec(worktree: &Path, rev: &str) -> ModelRepairSpec {
         validator: validator(),
         validator_timeout: std::time::Duration::from_secs(240),
         max_attempts: 4,
-        // Reuse a single validator target dir within this repair execution to
-        // avoid redundant recompiles under parallel test contention (baseline
-        // and attempts share incremental state; tree_digest excludes it).
-        validator_target_dir: Some(worktree.join(".lite-validator-shared")),
+        // Isolate validator artifacts between source states to prevent
+        // stale compiled artifacts from influencing validation.
+        validator_target_dir: None,
         prompt_context: None,
         source: None,
         egress_grant: None,
