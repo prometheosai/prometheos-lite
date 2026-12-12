@@ -34,6 +34,46 @@ These relationships are snapshots, not proof that a branch remains unchanged at 
 7. **Foundry evaluates, Lite emits evidence.** Foundry owns reproducible benchmarks, aggregation, certification and claims. Record exact integrated SHA, fixtures, environment, skipped gates and externally blocked acceptance before asserting conformance.
 8. **PrometheOS consumes, does not fork.** The product/control-plane surface consumes versioned Lite/SOMA contracts; it does not duplicate the governed execution kernel, SQLite migrations, evidence journal or permissions.
 
+## P2 research extension — evolutionary candidate search (Issue #172)
+
+**Status:** PROPOSED / RESEARCH ONLY / NOT IMPLEMENTED / NOT EMPIRICALLY QUALIFIED. This section extends the existing speculative multi-implementation experiment. It does not authorize production activation, a new runtime, an evaluator, a memory store, autonomous source application, or any authority change.
+
+ASI-Evolve is an algorithmic reference only. Reuse Lite's existing governed candidate fan-out and Foundry's existing evaluation ownership. Do not add an ASI-Evolve dependency or import its orchestration, persistence, FAISS, or shell-execution implementation.
+
+### Candidate-selection policies
+
+Retain the existing policies in Lite #172 and Foundry #83. Add two optional offline comparison arms:
+
+- **UCB-inspired exploration/exploitation:** select among an already-qualified candidate set using an explicit, pre-registered reward definition and exploration term. Reward may use only independently accepted task outcomes. An LLM judge score, candidate self-report, or unverified test result is not reward evidence. Unvisited candidates may receive bounded exploration only within the declared budget.
+- **Island-based diversity:** maintain separate candidate populations with declared diversity features. Compare local selection, archive reuse and bounded migration. Migration preserves exact parent/candidate lineage and transfers only immutable candidate artifacts or references; it does not merge mutable workspaces or evidence histories.
+
+UCB and island policies are research arms, not production defaults. Eligibility, authority, compatibility, workspace isolation, required validation and resource admission precede every policy. A score cannot make an ineligible candidate eligible.
+
+### Candidate-generation dimension
+
+Compare two independently declared strategies:
+
+1. **Incremental mutation:** apply a bounded, exact-base SEARCH/REPLACE or structured patch to a pinned parent candidate.
+2. **Rewrite:** generate a complete candidate from the same frozen task specification and declared context.
+
+Treat generation strategy as a separate experimental factor from selection policy. Record the parent SHA, patch digest, changed paths, prompt/context, model/harness, toolchain, attempts and resulting candidate SHA. Do not silently mix a rewrite with an incremental mutation in one comparison arm.
+
+### Controlled comparison and measurements
+
+Use identical task/repository revisions, effective authority, context policy, tool/validation environment and total resource envelope wherever feasible. Declare every varying dimension. Compare human selection, deterministic ranking, first-safe-within-budget, UCB-inspired selection and island sampling. Include single-candidate and all-candidates-fail controls.
+
+Measure independently accepted task success, selection regret against the fully evaluated candidate set, false-success rate, candidate diversity, correlated failures, total attempts and verification cost, token/compute/memory/time consumption, latency, recovery, cancellation, and human intervention. Preserve failed, rejected and null outcomes. Report unknown or incompatible measurements as unknown/not comparable, never zero.
+
+### Ownership and promotion boundary
+
+- **Lite:** execute isolated candidates and emit immutable, replayable raw evidence.
+- **Foundry #83:** independently evaluate policies, compute selection regret and issue benchmark conclusions.
+- **SOMA/SOMA++:** retain canonical work identity, semantics and authority contracts.
+- **Mnemosyne:** retain only provenance-bound, independently verified lessons when its existing admission and privacy rules permit.
+- **Human approval:** remains required for source application, merge, release or any protected effect.
+
+A research result does not promote the feature. Issue dependencies #124, #154, #171 and #128 remain unchanged. This extension is P2 and cannot move parallel execution ahead of sequential correctness or continuity prerequisites.
+
 ## Integration evidence required
 
 - Exact PR HEAD, merge base, changed-file list and unexpected changes assessment.
