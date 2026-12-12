@@ -72,6 +72,20 @@ Measure independently accepted task success, selection regret against the fully 
 - **Mnemosyne:** retain only provenance-bound, independently verified lessons when its existing admission and privacy rules permit.
 - **Human approval:** remains required for source application, merge, release or any protected effect.
 
+### Structured lesson evidence (Mnemosyne boundary)
+
+A reusable lesson is a provenance-bound evidence object, not a score, free-form memory, or executable instruction. When an existing Mnemosyne admission path permits retention, the lesson record should identify:
+
+- experiment and candidate IDs, parent lineage, exact repository/task/specification digests and source revision;
+- candidate-generation method, selection-policy/version, model/harness/toolchain and declared resource envelope;
+- outcome class (independently accepted, rejected, failed, inconclusive or NOT_RUN), with raw evidence references and digests;
+- independent verifier identity and exact accepted candidate/evidence revision;
+- conditions under which the result was observed, uncertainty, known limitations and counterexamples;
+- scope of permitted reuse, freshness, supersession/revocation status and retention policy.
+
+Retain negative and null outcomes. Do not promote an LLM explanation, score, or unverified test as a lesson. Retrieval returns a source-backed evidence candidate with provenance and limitations; it does not authorize execution, alter canonical semantics, or override current task validation. Mnemosyne remains the durable store; Lite remains the execution/evidence producer; Foundry remains the independent evaluator.
+
+
 A research result does not promote the feature. Issue dependencies #124, #154, #171 and #128 remain unchanged. This extension is P2 and cannot move parallel execution ahead of sequential correctness or continuity prerequisites.
 
 ## Integration evidence required
