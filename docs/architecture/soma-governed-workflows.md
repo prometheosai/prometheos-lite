@@ -168,3 +168,41 @@ These features require the canonical AST, compiler, governance model, and evalua
 ## Product boundary
 
 SOMA is not a competing runtime. PrometheOS Lite remains the runtime and developer-facing product. SOMA defines lawful workflow semantics, while SOMA++ defines the portable contracts used by the runtime, Mnemosyne, Foundry, providers, and execution harnesses.
+
+## External Task protocol interoperability (proposed adapter mapping)
+
+An external Task API is an adapter over the existing governed workflow and
+durable execution model. It must not introduce a parallel scheduler, journal,
+approval store, or authority source. SOMA++ owns transport-neutral semantics;
+Lite owns production execution and the authoritative local run/attempt state.
+
+| External Task status | Lite/SOMA interpretation |
+|---|---|
+| `working` | Non-terminal observation of an existing durable run/operation. |
+| `input_required` | Persist a typed suspension/input request and release the worker while waiting. It is not approval. |
+| `completed` | Report completion only after Lite validation, required evidence capture, and the canonical terminal outcome. |
+| `failed` | Preserve typed failure and evidence; do not infer that a provider/tool side effect did not occur. |
+| `cancelled` | Preserve cancellation actor/reason and process/adapter evidence; do not imply rollback or settlement. |
+
+External task IDs are namespaced correlation references bound to the canonical
+task/run identity, SOMA++ contract version, Lite source revision, policy and
+authority snapshot, adapter revision, and evidence lineage. Reconnect/replay
+must resolve against durable state rather than hidden conversation, PTY, or
+process-local memory.
+
+A cancellation request, adapter acknowledgement, process-tree termination,
+external-effect rollback, and settlement are separate events. Retry remains
+subject to the existing idempotency and side-effect boundary. Unknown protocol
+states, lossy mappings, stale identities, unsupported versions, and conflicting
+terminal observations fail closed.
+
+The canonical ownership map remains:
+- SOMA: TypedOutcome, SuspensionPoint/ResumeToken, WorkEvent and capability semantics;
+- Lite: runtime execution, process/lease lifecycle, tool boundary and evidence emission;
+- Mnemosyne: durable provenance and retrieval;
+- Foundry: independent conformance, continuity and task-success evaluation;
+- Central Agents: canonical versioned Skill source and distribution.
+
+This is a proposed documentary adapter mapping only. It does not authorize
+runtime wiring, external service exposure, new dependencies, paid operations,
+or changes to existing security/release gates.
