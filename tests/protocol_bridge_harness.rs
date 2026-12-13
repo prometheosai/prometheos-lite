@@ -11,6 +11,11 @@
 //! envelope over stdin/stdout. No in-memory replay, no ScriptedProtocolHarness
 //! fixture is used as a production claim.
 
+// The protocol fixture worker is a test-support target: this suite needs the
+// `protocol-test-worker` feature (enabled by the repository-native
+// `--all-features` test invocation, never by production builds).
+#![cfg(feature = "protocol-test-worker")]
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

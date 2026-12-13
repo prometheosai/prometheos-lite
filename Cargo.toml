@@ -76,9 +76,12 @@ path = "src/main.rs"
 # stdin/stdout. Built by `cargo test` so integration tests exercise an
 # actual process boundary via CARGO_BIN_EXE_protocol_test_worker. It is
 # NOT a production adapter and claims no external protocol support.
+# Test-only target: `required-features` keeps it out of default production
+# builds/installations; the repository-native test invocation enables it.
 [[bin]]
 name = "protocol_test_worker"
 path = "src/bin/protocol_test_worker.rs"
+required-features = ["protocol-test-worker"]
 
 # Deterministic external coding-agent compatibility subject (issue #154,
 # slice J): a separate JSON-RPC 2.0 process proving the governed boundary
@@ -91,6 +94,9 @@ path = "src/bin/external_subject_worker.rs"
 [features]
 default = []
 legacy = []  # Enable legacy agent/core modules for backward compatibility
+# Test-support feature for the deterministic protocol-bridge fixture worker.
+# Never enabled by production builds or installs.
+protocol-test-worker = []
 
 [profile.test]
 debug = 0

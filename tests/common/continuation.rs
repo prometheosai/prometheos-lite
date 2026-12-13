@@ -186,9 +186,17 @@ fn fenced_entry<'a>(
     Ok(entry)
 }
 
+/// Test-only fault hook: when set to `1`, `mark_executing` fails deterministically
+/// so the post-claim finalizer's coverage of the executing-mark step can be
+/// proved without relying on process timing.
+pub const FAIL_MARK_ENV: &str = "PROMETHEOS_SLICE_B_FAIL_MARK";
+
 /// Mark the claimed entry as executing: the durable boundary immediately
 /// before any adapter effect.
 pub fn mark_executing(repo: &Path, key: &str, run_id: &str) -> anyhow::Result<()> {
+    if std::env::var(FAIL_MARK_ENV).as_deref() == Ok("1") {
+        anyhow::bail!("injected mark_executing failure (test fault hook)");
+    }
     let Some(_lock) = WorkflowFileLock::try_acquire(repo, CLAIM_LOCK)? else {
         anyhow::bail!("registry contended while marking the step in progress");
     };
@@ -477,6 +485,11 @@ pub fn resolve_within_allowed(requested: &Path, allowed_prefix: &str) -> anyhow:
 /// share mode that denies rename/delete. A pathname substitution of an
 /// ancestor therefore cannot redirect creation outside the approved root.
 /// Other platforms fail closed.
+///
+/// The approved root itself is opened WITHOUT following links and its opened
+/// identity is verified against the canonical authorized root before any
+/// component is created.
+#[allow(dead_code)] // Kept as the plain-path API; the continuation suite uses the pinned variant.
 pub fn create_and_validate_remap_root(
     resolved: &Path,
     allowed_prefix: &str,
@@ -493,9 +506,35 @@ pub fn create_and_validate_remap_root_with_hook<F: FnOnce()>(
     allowed_prefix: &str,
     hook: F,
 ) -> anyhow::Result<PathBuf> {
+    let (path, pinned) =
+        create_and_validate_remap_root_pinned_with_hook(resolved, allowed_prefix, hook)?;
+    drop(pinned);
+    Ok(path)
+}
+
+/// Identity-pinned variant: the returned [`PinnedRemapRoot`] keeps the trusted
+/// directory boundary alive so a caller can hold it THROUGH the actual
+/// acquisition, not merely through helper creation.
+pub fn create_and_validate_remap_root_pinned_with_hook<F: FnOnce()>(
+    resolved: &Path,
+    allowed_prefix: &str,
+    hook: F,
+) -> anyhow::Result<(PathBuf, PinnedRemapRoot)> {
+    create_and_validate_remap_root_pinned_with_hooks(resolved, allowed_prefix, || {}, hook)
+}
+
+/// Same, with an additional hook invoked after the approved root is
+/// canonicalized and BEFORE the root itself is opened. Tests use it to inject
+/// a deterministic substitution at the initial root open.
+pub fn create_and_validate_remap_root_pinned_with_hooks<F: FnOnce(), G: FnOnce()>(
+    resolved: &Path,
+    allowed_prefix: &str,
+    before_root_open: F,
+    hook: G,
+) -> anyhow::Result<(PathBuf, PinnedRemapRoot)> {
     let canon_allowed = std::fs::canonicalize(allowed_prefix)
         .map_err(|e| anyhow::anyhow!("approved remap root cannot be canonicalized: {e}"))?;
-    create_components_no_follow(resolved, allowed_prefix, hook)?;
+    let pinned = create_components_no_follow(resolved, allowed_prefix, before_root_open, hook)?;
     let canonical = std::fs::canonicalize(resolved).with_context(|| {
         format!(
             "created remap root cannot be canonicalized: {}",
@@ -506,14 +545,112 @@ pub fn create_and_validate_remap_root_with_hook<F: FnOnce()>(
         path_within(&canonical, &canon_allowed),
         "created remap root is not inside the approved root"
     );
-    Ok(strip_verbatim(canonical))
+    pinned.verify_unchanged()?;
+    Ok((strip_verbatim(canonical), pinned))
 }
 
-fn create_components_no_follow<F: FnOnce()>(
+/// The trusted directory boundary kept open across an acquisition.
+///
+/// The identity is captured from the canonical authorized root BEFORE any
+/// substitution hook can run; every later handle/path is compared against
+/// that captured identity, never against a re-resolution of a possibly
+/// substituted path.
+///
+/// On Windows every existing/created component is held with a share mode that
+/// denies rename/delete, so the pathname cannot be swapped while the pin is
+/// alive. On Unix the root is a directory descriptor opened with
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and identity-checked; Unix cannot
+/// deny a rename of an ancestor, so [`PinnedRemapRoot::verify_unchanged`] is a
+/// fail-closed identity boundary, not a claim of race freedom.
+pub struct PinnedRemapRoot {
+    root: PathBuf,
+    authorized_root: PathBuf,
+    authorized_identity: (u64, u64),
+    #[cfg(windows)]
+    windows_pins: Vec<(PathBuf, std::fs::File)>,
+    #[cfg(unix)]
+    unix_directory: std::fs::File,
+}
+
+impl PinnedRemapRoot {
+    /// Fail closed if either the authorized root or the created remap root no
+    /// longer resolves to the identity captured before the first open.
+    pub fn verify_unchanged(&self) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            // The APPROVED root must still be the pre-hook authorized object:
+            // this is the ancestor-substitution check.
+            let authorized = windows_open_pinned(&self.authorized_root)?;
+            anyhow::ensure!(
+                windows_identity(&authorized)? == self.authorized_identity,
+                "approved remap root was substituted after authorization"
+            );
+            let (_, root_pin) = self
+                .windows_pins
+                .first()
+                .expect("the approved root is pinned");
+            anyhow::ensure!(
+                windows_identity(root_pin)? == self.authorized_identity,
+                "pinned remap root identity is not the authorized root"
+            );
+            // The CREATED remap root must still be the deepest pinned object.
+            let fresh = windows_open_pinned(&self.root)?;
+            let (_, deepest) = self
+                .windows_pins
+                .last()
+                .expect("the remap root itself is pinned");
+            anyhow::ensure!(
+                windows_identity(&fresh)? == windows_identity(deepest)?,
+                "remap root path was substituted after pinning"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let authorized =
+                std::fs::symlink_metadata(&self.authorized_root).with_context(|| {
+                    format!(
+                        "authorized remap root is no longer present: {}",
+                        self.authorized_root.display()
+                    )
+                })?;
+            anyhow::ensure!(
+                !authorized.file_type().is_symlink(),
+                "authorized remap root path became a symlink after pinning"
+            );
+            anyhow::ensure!(
+                unix_directory_identity(&authorized) == self.authorized_identity,
+                "approved remap root was substituted after authorization"
+            );
+            let current = std::fs::symlink_metadata(&self.root).with_context(|| {
+                format!(
+                    "pinned remap root is no longer present: {}",
+                    self.root.display()
+                )
+            })?;
+            anyhow::ensure!(
+                !current.file_type().is_symlink(),
+                "pinned remap root path became a symlink after pinning"
+            );
+            anyhow::ensure!(
+                unix_directory_identity(&current)
+                    == unix_directory_identity(&self.unix_directory.metadata()?),
+                "remap root path was substituted after pinning"
+            );
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            anyhow::bail!("no directory identity primitive on this platform");
+        }
+        Ok(())
+    }
+}
+
+fn create_components_no_follow<F: FnOnce(), G: FnOnce()>(
     resolved: &Path,
     allowed_prefix: &str,
-    hook: F,
-) -> anyhow::Result<()> {
+    before_root_open: F,
+    hook: G,
+) -> anyhow::Result<PinnedRemapRoot> {
     let canon_allowed = std::fs::canonicalize(allowed_prefix)
         .map_err(|e| anyhow::anyhow!("approved remap root cannot be canonicalized: {e}"))?;
     let allowed_display = strip_verbatim(canon_allowed.clone());
@@ -521,13 +658,53 @@ fn create_components_no_follow<F: FnOnce()>(
         .or_else(|| strip_prefix_portable(resolved, &canon_allowed))
         .ok_or_else(|| anyhow::anyhow!("remap root is not lexically under the approved root"))?
         .to_path_buf();
+    // Capture the AUTHORIZED identity before any hook can substitute a
+    // component. On Windows the capture is itself a share-denying pin, so the
+    // pre-open window is closed as well.
+    #[cfg(windows)]
+    let (root_handle, authorized_identity) = {
+        let handle = windows_open_pinned(&canon_allowed)?;
+        let identity = windows_identity(&handle)?;
+        (handle, identity)
+    };
+    #[cfg(unix)]
+    let authorized_identity = {
+        let metadata = std::fs::metadata(&canon_allowed).with_context(|| {
+            format!(
+                "approved remap root cannot be inspected: {}",
+                canon_allowed.display()
+            )
+        })?;
+        anyhow::ensure!(metadata.is_dir(), "approved remap root is not a directory");
+        unix_directory_identity(&metadata)
+    };
+    before_root_open();
     #[cfg(windows)]
     {
-        windows_create_components(&canon_allowed, &relative, hook)
+        let windows_pins = windows_create_components(
+            &canon_allowed,
+            root_handle,
+            authorized_identity,
+            &relative,
+            hook,
+        )?;
+        Ok(PinnedRemapRoot {
+            root: resolved.to_path_buf(),
+            authorized_root: canon_allowed.clone(),
+            authorized_identity,
+            windows_pins,
+        })
     }
     #[cfg(unix)]
     {
-        unix_create_components(&canon_allowed, &relative, hook)
+        let unix_directory =
+            unix_create_components(&canon_allowed, authorized_identity, &relative, hook)?;
+        Ok(PinnedRemapRoot {
+            root: resolved.to_path_buf(),
+            authorized_root: canon_allowed.clone(),
+            authorized_identity,
+            unix_directory,
+        })
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -609,14 +786,18 @@ fn windows_identity(file: &std::fs::File) -> anyhow::Result<(u64, u64)> {
 #[cfg(windows)]
 fn windows_create_components<F: FnOnce()>(
     root: &Path,
+    root_handle: std::fs::File,
+    authorized_identity: (u64, u64),
     relative: &Path,
     hook: F,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<(PathBuf, std::fs::File)>> {
     use winapi::um::fileapi::CreateDirectoryW;
 
     let mut pinned: Vec<(PathBuf, std::fs::File)> = Vec::new();
-    let root_handle = windows_open_pinned(root)?;
-    let _ = windows_identity(&root_handle)?;
+    anyhow::ensure!(
+        windows_identity(&root_handle)? == authorized_identity,
+        "remap root identity changed between authorization and open"
+    );
     pinned.push((root.to_path_buf(), root_handle));
     let mut hook = Some(hook);
     let mut current = root.to_path_buf();
@@ -656,7 +837,53 @@ fn windows_create_components<F: FnOnce()>(
     if let Some(run) = hook.take() {
         run();
     }
-    Ok(())
+    Ok(pinned)
+}
+
+#[cfg(unix)]
+fn unix_directory_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
+}
+
+/// Open the authorized root itself with no-follow directory semantics and
+/// verify the opened identity against the identity captured BEFORE any
+/// substitution hook ran. Re-canonicalizing the path here would be circular:
+/// a substituted ancestor would redirect both the open and the re-check.
+#[cfg(unix)]
+fn open_root_no_follow(
+    root: &Path,
+    authorized_identity: (u64, u64),
+) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::FromRawFd as _;
+
+    let root_c =
+        std::ffi::CString::new(root.as_os_str().as_bytes()).context("remap root contains NUL")?;
+    let fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "cannot open remap root without following links: {}",
+                root.display()
+            )
+        });
+    }
+    let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+    let actual = directory
+        .metadata()
+        .context("cannot inspect the remap root descriptor")?;
+    anyhow::ensure!(actual.is_dir(), "remap root is not a directory");
+    anyhow::ensure!(
+        unix_directory_identity(&actual) == authorized_identity,
+        "remap root identity changed between authorization and open"
+    );
+    Ok(directory)
 }
 
 /// Walk the relative tail with `openat`/`mkdirat` from a pinned root
@@ -664,14 +891,14 @@ fn windows_create_components<F: FnOnce()>(
 #[cfg(unix)]
 fn unix_create_components<F: FnOnce()>(
     root: &Path,
+    authorized_identity: (u64, u64),
     relative: &Path,
     hook: F,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<std::fs::File> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
 
-    let mut directory = std::fs::File::open(root)
-        .with_context(|| format!("cannot open remap root {}", root.display()))?;
+    let mut directory = open_root_no_follow(root, authorized_identity)?;
     let mut hook = Some(hook);
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
@@ -725,15 +952,184 @@ fn unix_create_components<F: FnOnce()>(
     if let Some(run) = hook.take() {
         run();
     }
-    Ok(())
+    Ok(directory)
+}
+
+// ---------------------------------------------------------------------------
+// Effective authority policy
+// ---------------------------------------------------------------------------
+
+/// Normalize one repository-relative authority pattern. Only exact paths and
+/// `prefix/**` are accepted: absolute paths, traversal, empty components and
+/// ambiguous wildcard forms are rejected instead of being silently dropped.
+pub fn normalize_authority_pattern(pattern: &str) -> anyhow::Result<String> {
+    let normalized = pattern.replace('\\', "/");
+    anyhow::ensure!(
+        !normalized.is_empty() && normalized != "/",
+        "authority path pattern must not be empty"
+    );
+    // A trailing separator denotes a directory prefix; represent it as the
+    // unambiguous `prefix/**` form instead of dropping the descendant scope.
+    let trailing_dir = normalized.ends_with('/');
+    let normalized = normalized.trim_end_matches('/');
+    anyhow::ensure!(
+        !normalized.starts_with('/') && !normalized.contains(':'),
+        "authority path pattern must be repository-relative: {pattern:?}"
+    );
+    let mut parts: Vec<&str> = normalized.split('/').collect();
+    let explicit_glob = parts.last() == Some(&"**");
+    if explicit_glob {
+        parts.pop();
+    }
+    anyhow::ensure!(
+        !parts.is_empty(),
+        "authority glob must name a prefix: {pattern:?}"
+    );
+    for part in &parts {
+        anyhow::ensure!(
+            !part.is_empty() && *part != "." && *part != "..",
+            "authority path pattern contains an empty, '.' or '..' component: {pattern:?}"
+        );
+        anyhow::ensure!(
+            !part.contains('*') && !part.contains('?') && !part.contains('['),
+            "authority path pattern supports only a trailing '/**': {pattern:?}"
+        );
+    }
+    let mut out = parts.join("/");
+    if explicit_glob || trailing_dir {
+        out.push_str("/**");
+    }
+    Ok(out)
+}
+
+/// Whether the normalized `pattern` covers the repository-relative `path`.
+pub fn path_pattern_covers(pattern: &str, path: &str) -> bool {
+    let pattern = pattern.replace('\\', "/");
+    let path = path.replace('\\', "/");
+    match pattern.strip_suffix("/**") {
+        Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
+        None => path == pattern,
+    }
+}
+
+/// The COMPLETE effective policy derived from one accepted authority snapshot.
+/// This is the single policy that the permit and the effect boundary are
+/// bound to; the digest identifies exactly these fields.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveAuthorityPolicy {
+    pub allowed_paths: Vec<String>,
+    pub forbidden_paths: Vec<String>,
+    pub allow_dependency_changes: bool,
+    pub max_files_changed: Option<usize>,
+    pub max_lines_changed: Option<usize>,
+}
+
+impl EffectiveAuthorityPolicy {
+    /// Digest of the canonical policy document (the value a snapshot's
+    /// `policy_digest` must carry to be bound to what is enforced).
+    pub fn digest(&self) -> String {
+        let value = serde_json::to_value(self).expect("policy serializes");
+        prometheos_lite::workflow::soma::try_canonical_digest(&value)
+            .expect("Lite-constructed policy is canonical")
+    }
+
+    /// The recorded digest must be the digest of THIS policy, not merely a
+    /// syntactically valid SHA-256.
+    pub fn verify_identity(&self, authority: &AuthoritySnapshot) -> anyhow::Result<()> {
+        let recorded = authority
+            .policy_digest
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("authority carries no policy digest"))?;
+        anyhow::ensure!(
+            recorded == self.digest(),
+            "recorded policy digest is not bound to the derived enforcement policy"
+        );
+        Ok(())
+    }
+}
+
+/// Derive and validate the one effective policy from the complete snapshot.
+pub fn derive_effective_policy(
+    authority: &AuthoritySnapshot,
+) -> anyhow::Result<EffectiveAuthorityPolicy> {
+    let allowed_paths = authority
+        .allowed_paths
+        .iter()
+        .map(|pattern| normalize_authority_pattern(pattern))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        !allowed_paths.is_empty(),
+        "authority allows no path; a process-exec step cannot be bounded"
+    );
+    let forbidden_paths = authority
+        .forbidden_paths
+        .iter()
+        .map(|pattern| normalize_authority_pattern(pattern))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    // Path lists are sets: order (and duplicates) must not change the policy
+    // identity. The canonical portable-state export sorts the same lists.
+    let mut allowed_paths = allowed_paths;
+    allowed_paths.sort();
+    allowed_paths.dedup();
+    let mut forbidden_paths = forbidden_paths;
+    forbidden_paths.sort();
+    forbidden_paths.dedup();
+    for allowed in &allowed_paths {
+        for forbidden in &forbidden_paths {
+            anyhow::ensure!(
+                !path_pattern_covers(forbidden, allowed),
+                "allowed path {allowed:?} is forbidden by {forbidden:?}"
+            );
+        }
+    }
+    if !authority.allow_dependency_changes {
+        for dependency in ["Cargo.toml", "Cargo.lock"] {
+            anyhow::ensure!(
+                !allowed_paths
+                    .iter()
+                    .any(|pattern| path_pattern_covers(pattern, dependency)),
+                "dependency file {dependency} is allowed while dependency changes are forbidden"
+            );
+            anyhow::ensure!(
+                forbidden_paths
+                    .iter()
+                    .any(|pattern| path_pattern_covers(pattern, dependency)),
+                "dependency changes are forbidden but {dependency} is not forbidden"
+            );
+        }
+    }
+    Ok(EffectiveAuthorityPolicy {
+        allowed_paths,
+        forbidden_paths,
+        allow_dependency_changes: authority.allow_dependency_changes,
+        max_files_changed: authority.max_files_changed,
+        max_lines_changed: authority.max_lines_changed,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Equal-or-narrower authority
 // ---------------------------------------------------------------------------
 
+/// Whether every repository-relative path covered by `child` is also covered
+/// by `parent` (pattern containment, not string equality).
+fn pattern_within(child: &str, parent: &str) -> bool {
+    let Ok(child) = normalize_authority_pattern(child) else {
+        return false;
+    };
+    let Ok(parent) = normalize_authority_pattern(parent) else {
+        return false;
+    };
+    match parent.strip_suffix("/**") {
+        Some(prefix) => child == prefix || child.starts_with(&format!("{prefix}/")),
+        None => child == parent,
+    }
+}
+
 /// The resumed worker may hold equal or strictly narrower authority than the
-/// recorded checkpoint authority — never wider.
+/// recorded checkpoint authority — never wider. Each snapshot's policy digest
+/// must be bound to its own derived policy.
 pub fn check_authority_narrowing(
     recorded: &AuthoritySnapshot,
     resumed: &AuthoritySnapshot,
@@ -750,16 +1146,22 @@ pub fn check_authority_narrowing(
         recorded.authority,
         resumed.authority
     );
-    for p in &resumed.allowed_paths {
+    for pattern in &resumed.allowed_paths {
         anyhow::ensure!(
-            recorded.allowed_paths.iter().any(|a| a == p),
-            "resumed authority widens allowed_paths: {p}"
+            recorded
+                .allowed_paths
+                .iter()
+                .any(|recorded| pattern_within(pattern, recorded)),
+            "resumed authority widens allowed_paths: {pattern}"
         );
     }
-    for f in &recorded.forbidden_paths {
+    for pattern in &recorded.forbidden_paths {
         anyhow::ensure!(
-            resumed.forbidden_paths.iter().any(|a| a == f),
-            "resumed authority narrows forbidden_paths: missing {f}"
+            resumed
+                .forbidden_paths
+                .iter()
+                .any(|resumed| pattern_within(pattern, resumed)),
+            "resumed authority narrows forbidden_paths: {pattern} is no longer forbidden"
         );
     }
     anyhow::ensure!(
@@ -786,9 +1188,15 @@ pub fn check_authority_narrowing(
         }
         (Some(_), None) | (None, None) => {}
     }
-    anyhow::ensure!(
-        resumed.policy_digest == recorded.policy_digest,
-        "resumed authority carries a different policy digest"
-    );
+    // The recorded digest must bind the policy actually derived from each
+    // snapshot. An empty allowed-path set is structurally a narrowing; the
+    // envelope check refuses it as unbounded before any effect.
+    for snapshot in [recorded, resumed] {
+        match derive_effective_policy(snapshot) {
+            Ok(policy) => policy.verify_identity(snapshot)?,
+            Err(_) if snapshot.allowed_paths.is_empty() => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(())
 }

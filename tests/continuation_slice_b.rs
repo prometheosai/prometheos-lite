@@ -32,6 +32,11 @@
 //!   and malformed-identity modes exist only to measure the real execution
 //!   boundary; they are not production capability.
 
+// The protocol fixture worker is a test-support target: this suite needs the
+// `protocol-test-worker` feature (enabled by the repository-native
+// `--all-features` test invocation, never by production builds).
+#![cfg(feature = "protocol-test-worker")]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -83,10 +88,11 @@ mod continuation;
 
 use common::task_execution::{git, stage_source_repository};
 use continuation::{
-    ClaimOutcome, check_authority_narrowing, claim_entry, claim_key,
-    create_and_validate_remap_root, create_and_validate_remap_root_with_hook, mark_executing,
-    record_completed, record_failed, resolve_within_allowed, try_claim,
-    verify_journal_entry_digest,
+    ClaimOutcome, EffectiveAuthorityPolicy, check_authority_narrowing, claim_entry, claim_key,
+    create_and_validate_remap_root_pinned_with_hook,
+    create_and_validate_remap_root_pinned_with_hooks, create_and_validate_remap_root_with_hook,
+    derive_effective_policy, mark_executing, path_pattern_covers, record_completed, record_failed,
+    resolve_within_allowed, try_claim, verify_journal_entry_digest,
 };
 
 // ---------------------------------------------------------------------------
@@ -302,13 +308,14 @@ async fn unpermitted_capability_refuses_before_adapter_execution() {
         .run(step(serde_json::json!({"mode": "echo"})), &mut dispatch)
         .await;
     assert!(result.is_err(), "an unpermitted capability must refuse");
+    let calls = dispatch.calls();
+    drop(dispatch);
     assert!(
         runner.journal().is_empty(),
         "no governed adapter call may occur before the refusal"
     );
     assert_eq!(
-        dispatch.calls(),
-        1,
+        calls, 1,
         "the call was attempted but refused by governance before execution; \
          calls() alone is not proof a child ran"
     );
@@ -427,6 +434,17 @@ const WORKSPACE_REF_EVIDENCE_FILE: &str = "evidence/slice_b_workspace_ref.json";
 const EVIDENCE_BUNDLE_FILE: &str = "slice_b_evidence_bundle.json";
 const FAILURE_EVIDENCE_FILE: &str = "slice_b_failure_evidence.json";
 
+/// The exact evidence inventory a terminal completion must carry: one
+/// artifact per kind at its canonical checkpoint-relative path.
+const REQUIRED_EVIDENCE_ARTIFACTS: &[(&str, &str)] = &[
+    ("harness-outcome", OUTCOME_EVIDENCE_FILE),
+    ("journal-entry", JOURNAL_EVIDENCE_FILE),
+    ("protocol-checkpoint", PROTOCOL_CHECKPOINT_EVIDENCE_FILE),
+    ("continuation", CONTINUATION_EVIDENCE_FILE),
+    ("workspace-manifest", WORKSPACE_MANIFEST_EVIDENCE_FILE),
+    ("workspace-ref", WORKSPACE_REF_EVIDENCE_FILE),
+];
+
 const ENV_ROLE: &str = "PROMETHEOS_SLICE_B_ROLE";
 const ENV_SANDBOX: &str = "PROMETHEOS_SLICE_B_SANDBOX";
 const ENV_RESULT: &str = "PROMETHEOS_SLICE_B_RESULT";
@@ -443,6 +461,8 @@ const ENV_WORKER_MODE: &str = "PROMETHEOS_SLICE_B_PROTOCOL_MODE";
 const ENV_PROTOCOL_EXE: &str = "PROMETHEOS_SLICE_B_PROTOCOL_EXE";
 const ENV_SWAP_REMAP: &str = "PROMETHEOS_SLICE_B_SWAP_REMAP";
 const ENV_SWAP_TARGET: &str = "PROMETHEOS_SLICE_B_SWAP_TARGET";
+const ENV_SWAP_ACQUIRE: &str = "PROMETHEOS_SLICE_B_SWAP_ACQUIRE";
+const ENV_SWAP_ACQUIRE_TARGET: &str = "PROMETHEOS_SLICE_B_SWAP_ACQUIRE_TARGET";
 const ENV_RACE_INJECT: &str = "PROMETHEOS_SLICE_B_RACE_INJECT";
 const ENV_RACE_TARGET: &str = "PROMETHEOS_SLICE_B_RACE_TARGET";
 const ENV_CHILD_HANG: &str = "PROMETHEOS_SLICE_B_CHILD_HANG";
@@ -454,23 +474,225 @@ fn fixture_repo() -> PathBuf {
 }
 
 /// Test-only marker channel shared with `protocol_test_worker`: the worker
-/// appends its PID to a FIXED file in its cwd only when the control file is
-/// present THERE. No path is supplied by the request.
+/// records ONE `<nonce> <pid>` invocation record in a FIXED file in its cwd,
+/// only when the control file carrying the nonce is present THERE. No path is
+/// supplied by the request. The record is created exclusively (create-new), so
+/// evidence can never be inherited from an earlier invocation.
 const TEST_MARKER_CONTROL: &str = ".lite-test-marker";
 const TEST_MARKER_EFFECTS: &str = ".lite-test-effects.log";
 
-fn enable_marker(workspace_root: &Path) {
-    std::fs::write(workspace_root.join(TEST_MARKER_CONTROL), b"").expect("marker control file");
+/// One measured invocation of the fixture worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkerRecord {
+    nonce: String,
+    pid: u32,
+}
+
+/// Tri-state measurement. `Absent` is only zero starts when the caller can
+/// prove no execution was attempted (or a typed pre-spawn refusal); after an
+/// attempted execution it is uncertainty, never zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MarkerEvidence {
+    Absent,
+    Records(Vec<MarkerRecord>),
+    Uncertain(String),
+}
+
+fn marker_link_like(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn parse_marker_records(text: &str) -> anyhow::Result<Vec<MarkerRecord>> {
+    let mut records = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let nonce = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("marker record carries no nonce"))?;
+        let pid_text = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("marker record carries no pid"))?;
+        anyhow::ensure!(
+            fields.next().is_none(),
+            "marker record carries unexpected extra fields"
+        );
+        anyhow::ensure!(
+            !nonce.is_empty()
+                && nonce.len() <= 128
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "marker record nonce is malformed"
+        );
+        let pid: u32 = pid_text
+            .parse()
+            .map_err(|_| anyhow::anyhow!("marker record pid is not a u32"))?;
+        anyhow::ensure!(pid != 0, "marker record pid must be non-zero");
+        records.push(MarkerRecord {
+            nonce: nonce.to_string(),
+            pid,
+        });
+    }
+    anyhow::ensure!(!records.is_empty(), "marker file carries no records");
+    Ok(records)
+}
+
+fn read_marker_evidence(path: &Path) -> MarkerEvidence {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return MarkerEvidence::Absent;
+        }
+        Err(error) => {
+            return MarkerEvidence::Uncertain(format!("marker metadata unreadable: {error}"));
+        }
+    };
+    if marker_link_like(&metadata) {
+        return MarkerEvidence::Uncertain("marker path is a symlink or reparse point".to_string());
+    }
+    if !metadata.is_file() {
+        return MarkerEvidence::Uncertain("marker path is not a regular file".to_string());
+    }
+    match std::fs::read_to_string(path) {
+        Err(error) => MarkerEvidence::Uncertain(format!("marker file unreadable: {error}")),
+        Ok(text) => match parse_marker_records(&text) {
+            Ok(records) => MarkerEvidence::Records(records),
+            Err(error) => MarkerEvidence::Uncertain(format!("marker file corrupt: {error:#}")),
+        },
+    }
+}
+
+/// Marker count for contexts where no execution was attempted (or the
+/// evidence was already read post-run): uncertainty fails the test closed.
+fn marker_lines(path: &Path) -> usize {
+    match read_marker_evidence(path) {
+        MarkerEvidence::Absent => 0,
+        MarkerEvidence::Records(records) => records.len(),
+        MarkerEvidence::Uncertain(reason) => {
+            panic!(
+                "marker evidence for {} is uncertain: {reason}",
+                path.display()
+            )
+        }
+    }
+}
+
+/// Cross-check marker records against the control nonce written for this
+/// invocation. Records from a prior/forged invocation become uncertainty, not
+/// starts.
+fn bind_marker_evidence(workspace_root: &Path) -> MarkerEvidence {
+    let evidence = read_marker_evidence(&workspace_marker(workspace_root));
+    match evidence {
+        MarkerEvidence::Records(records) => {
+            match std::fs::read_to_string(workspace_root.join(TEST_MARKER_CONTROL)) {
+                Ok(nonce) if records.iter().all(|record| record.nonce == nonce.trim()) => {
+                    MarkerEvidence::Records(records)
+                }
+                Ok(_) => MarkerEvidence::Uncertain(
+                    "marker records do not carry the current control nonce".to_string(),
+                ),
+                Err(error) => MarkerEvidence::Uncertain(format!(
+                    "marker records exist but the control nonce is unreadable: {error}"
+                )),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Child-start evidence for an ATTEMPTED adapter execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChildAttempt {
+    KnownNoStart,
+    KnownStarts(usize),
+    Uncertain(String),
+}
+
+/// Classify an attempted execution. A child-start absence is known-no-effect
+/// ONLY under a typed pre-spawn refusal with absent evidence; missing,
+/// unreadable, corrupt, stale or mismatched evidence is uncertainty.
+fn classify_child_attempt(
+    workspace_root: &Path,
+    before: usize,
+    pre_spawn_refusal: bool,
+) -> ChildAttempt {
+    match bind_marker_evidence(workspace_root) {
+        MarkerEvidence::Records(records) => {
+            if records.len() > before {
+                ChildAttempt::KnownStarts(records.len() - before)
+            } else if records.len() == before {
+                if pre_spawn_refusal {
+                    ChildAttempt::KnownNoStart
+                } else {
+                    ChildAttempt::Uncertain(
+                        "no new nonce-bound marker record after an attempted execution".to_string(),
+                    )
+                }
+            } else {
+                ChildAttempt::Uncertain("marker records disappeared during the attempt".to_string())
+            }
+        }
+        MarkerEvidence::Absent => {
+            if before == 0 && pre_spawn_refusal {
+                ChildAttempt::KnownNoStart
+            } else {
+                ChildAttempt::Uncertain(
+                    "marker evidence is absent after an attempted execution".to_string(),
+                )
+            }
+        }
+        MarkerEvidence::Uncertain(reason) => ChildAttempt::Uncertain(reason),
+    }
+}
+
+/// A typed pre-spawn refusal proves no child process was created.
+fn is_typed_pre_spawn_refusal(error: &str) -> bool {
+    error.contains("not allowlisted") || error.contains("outside its declaration")
+}
+
+fn enable_marker(workspace_root: &Path) -> String {
+    // A unique per-invocation nonce; the worker binds its record to it.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nonce = format!(
+        "{}-{sequence}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let control = workspace_root.join(TEST_MARKER_CONTROL);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&control)
+        .expect("marker control file is created exclusively");
+    use std::io::Write as _;
+    file.write_all(nonce.as_bytes())
+        .expect("marker control nonce is written");
+    nonce
 }
 
 fn workspace_marker(workspace_root: &Path) -> PathBuf {
     workspace_root.join(TEST_MARKER_EFFECTS)
 }
 
-fn marker_lines(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .map(|text| text.lines().count())
-        .unwrap_or(0)
+fn control_nonce(workspace_root: &Path) -> String {
+    std::fs::read_to_string(workspace_root.join(TEST_MARKER_CONTROL))
+        .expect("marker control nonce readable")
 }
 
 fn write_result(env_key: &str, body: &Value) -> anyhow::Result<()> {
@@ -558,6 +780,33 @@ impl SliceBHandoff {
             portable_state::state_digest(&state)? == self.portable_state_digest,
             "portable state digest does not match the recorded digest"
         );
+        // Terminal semantics: the accepted handoff must carry exactly one
+        // completed STEP1 and exactly one pending, timestamp-free STEP2.
+        for (step_id, expected) in [
+            (STEP1, WorkStepStatus::Completed),
+            (STEP2, WorkStepStatus::Pending),
+        ] {
+            let matching: Vec<&WorkStep> = state
+                .steps
+                .iter()
+                .filter(|step| step.step_id == step_id)
+                .collect();
+            anyhow::ensure!(
+                matching.len() == 1,
+                "accepted handoff must contain exactly one {step_id:?}, found {}",
+                matching.len()
+            );
+            anyhow::ensure!(
+                matching[0].status == expected,
+                "{step_id:?} is not in the expected {expected:?} state"
+            );
+            if expected == WorkStepStatus::Pending {
+                anyhow::ensure!(
+                    matching[0].started_at.is_none() && matching[0].completed_at.is_none(),
+                    "pending {step_id:?} already carries execution timestamps"
+                );
+            }
+        }
 
         anyhow::ensure!(
             self.portable_state.repository.local_path.is_none(),
@@ -759,22 +1008,45 @@ fn write_evidence_document<T: Serialize>(
 
 /// Construct the distinct post-execution portable state. A's completed step is
 /// preserved, STEP2 becomes completed, and B's actual evidence is referenced.
+///
+/// Fallible by contract: the accepted handoff must contain EXACTLY ONE pending
+/// STEP2, the supplied execution start is the actual start (never completion
+/// time), and both timestamps must be valid and ordered.
 fn build_after_state(
     before: &PortableWorkState,
     outcome_digest: &str,
     artifacts: &[EvidenceArtifact],
     started_at: &str,
     accepted_authority: &AuthoritySnapshot,
-) -> PortableWorkState {
+) -> anyhow::Result<PortableWorkState> {
+    let started = chrono::DateTime::parse_from_rfc3339(started_at).map_err(|error| {
+        anyhow::anyhow!("execution start timestamp {started_at:?} is not RFC 3339: {error}")
+    })?;
     let t = now_iso();
+    let completed = chrono::DateTime::parse_from_rfc3339(&t)
+        .map_err(|error| anyhow::anyhow!("completion timestamp {t:?} is not RFC 3339: {error}"))?;
+    anyhow::ensure!(
+        started <= completed,
+        "execution start {started_at} is after completion {t}"
+    );
     let recorded_level = before.authority.authority;
     let mut after = before.clone();
+    let mut step2_count = 0usize;
     for step in after.steps.iter_mut() {
         if step.step_id == STEP2 {
+            step2_count += 1;
+            anyhow::ensure!(
+                step.status == WorkStepStatus::Pending,
+                "STEP2 is not in the expected pending state: {:?}",
+                step.status
+            );
+            anyhow::ensure!(
+                step.started_at.is_none() && step.completed_at.is_none(),
+                "STEP2 already carries execution timestamps"
+            );
             step.status = WorkStepStatus::Completed;
-            if step.started_at.is_none() {
-                step.started_at = Some(t.clone());
-            }
+            // The ACTUAL supplied start, never the completion time.
+            step.started_at = Some(started_at.to_string());
             step.completed_at = Some(t.clone());
             step.notes.push(format!(
                 "completed by worker B through {PROTOCOL_HARNESS_ID}@{PROTOCOL_REVISION}"
@@ -785,6 +1057,10 @@ fn build_after_state(
             ));
         }
     }
+    anyhow::ensure!(
+        step2_count == 1,
+        "accepted handoff must contain exactly one {STEP2:?}, found {step2_count}"
+    );
     // The accepted resumed snapshot becomes the effective authority. The
     // original broader snapshot remains preserved in A's untouched handoff
     // (history), never as effective authority here.
@@ -822,7 +1098,7 @@ fn build_after_state(
             media_type: Some("application/json".to_string()),
         });
     }
-    after
+    Ok(after)
 }
 
 /// Re-verify a durable terminal claim against its persisted evidence. Any
@@ -854,10 +1130,35 @@ fn verify_terminal_evidence(
         bundle.handoff_digest == handoff.checkpoint_digest,
         "terminal evidence belongs to a different handoff"
     );
+    // Exact evidence inventory: every required artifact kind appears exactly
+    // once at its canonical path, and no unaccounted artifact is accepted.
+    for (kind, expected_path) in REQUIRED_EVIDENCE_ARTIFACTS {
+        let matching: Vec<&EvidenceArtifact> = bundle
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.kind == *kind)
+            .collect();
+        anyhow::ensure!(
+            matching.len() == 1,
+            "expected exactly one {kind:?} evidence artifact, found {}",
+            matching.len()
+        );
+        anyhow::ensure!(
+            matching[0].path == *expected_path,
+            "{kind:?} evidence artifact has path {:?}, expected {expected_path:?}",
+            matching[0].path
+        );
+    }
     for artifact in &bundle.artifacts {
         anyhow::ensure!(
             artifact.path.starts_with("evidence/") && !artifact.path.contains(".."),
             "evidence artifact escapes the checkpoint directory: {}",
+            artifact.path
+        );
+        anyhow::ensure!(
+            REQUIRED_EVIDENCE_ARTIFACTS.contains(&(artifact.kind.as_str(), artifact.path.as_str())),
+            "unaccounted evidence artifact {} at {}",
+            artifact.kind,
             artifact.path
         );
         let path = checkpoint_dir.join(&artifact.path);
@@ -878,37 +1179,126 @@ fn verify_terminal_evidence(
         portable_state::state_digest(&after)? == bundle.after_state_digest,
         "after-state digest does not match the evidence bundle"
     );
-    for step in [STEP1, STEP2] {
-        anyhow::ensure!(
-            after
-                .steps
-                .iter()
-                .any(|s| s.step_id == step && s.status == WorkStepStatus::Completed),
-            "after-state does not record {step} as completed"
-        );
-    }
+    let step1: Vec<&WorkStep> = after.steps.iter().filter(|s| s.step_id == STEP1).collect();
+    anyhow::ensure!(step1.len() == 1, "after-state must carry exactly one STEP1");
+    anyhow::ensure!(
+        step1[0].status == WorkStepStatus::Completed,
+        "after-state does not record STEP1 as completed"
+    );
+    // Exactly one completed STEP2 with exactly one start and one completion
+    // timestamp, ordered, and bound to B's persisted execution provenance.
+    let step2: Vec<&WorkStep> = after.steps.iter().filter(|s| s.step_id == STEP2).collect();
+    anyhow::ensure!(
+        step2.len() == 1,
+        "after-state must carry exactly one STEP2, found {}",
+        step2.len()
+    );
+    anyhow::ensure!(
+        step2[0].status == WorkStepStatus::Completed,
+        "after-state does not record STEP2 as completed"
+    );
+    let started_at = step2[0]
+        .started_at
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("after-state STEP2 carries no start timestamp"))?;
+    let completed_at = step2[0]
+        .completed_at
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("after-state STEP2 carries no completion timestamp"))?;
+    let started = chrono::DateTime::parse_from_rfc3339(started_at)
+        .map_err(|e| anyhow::anyhow!("STEP2 start timestamp is not RFC 3339: {e}"))?;
+    let completed = chrono::DateTime::parse_from_rfc3339(completed_at)
+        .map_err(|e| anyhow::anyhow!("STEP2 completion timestamp is not RFC 3339: {e}"))?;
+    anyhow::ensure!(
+        started <= completed,
+        "STEP2 start timestamp is after completion"
+    );
+    let b_executions: Vec<&ExecutionProvenance> = after
+        .execution_history
+        .iter()
+        .filter(|entry| entry.harness.as_deref() == Some(PROTOCOL_HARNESS_ID))
+        .collect();
+    anyhow::ensure!(
+        b_executions.len() == 1,
+        "after-state must carry exactly one B execution provenance entry"
+    );
+    anyhow::ensure!(
+        b_executions[0].started_at.as_deref() == Some(started_at),
+        "STEP2 started_at is not the actual execution start"
+    );
+    anyhow::ensure!(
+        b_executions[0].completed_at.as_deref() == Some(completed_at),
+        "STEP2 completed_at is not the recorded execution completion"
+    );
+    // Every bundle artifact is referenced EXACTLY (kind, path/URI and digest),
+    // never by a coincidental digest match elsewhere.
     for artifact in &bundle.artifacts {
+        let matching: Vec<&PortableRef> = after
+            .artifact_refs
+            .iter()
+            .filter(|reference| reference.uri == artifact.path)
+            .collect();
         anyhow::ensure!(
-            after
-                .artifact_refs
-                .iter()
-                .any(|r| r.digest.as_deref() == Some(artifact.digest.as_str())),
-            "after-state does not reference evidence artifact {}",
+            matching.len() == 1,
+            "after-state must reference evidence artifact {} exactly once, found {}",
+            artifact.path,
+            matching.len()
+        );
+        anyhow::ensure!(
+            matching[0].kind == PortableRefKind::Artifact,
+            "after-state reference {} is not an artifact reference",
+            artifact.path
+        );
+        anyhow::ensure!(
+            matching[0].digest.as_deref() == Some(artifact.digest.as_str()),
+            "after-state reference {} carries a different digest",
             artifact.path
         );
     }
-    // The replacement workspace provenance must verify mutually: the ref
-    // authenticates the manifest and both agree with the handoff's logical
-    // workspace and pinned revision (no physical path is involved).
-    let persisted_manifest: WorkspaceManifestV1 = serde_json::from_slice(&std::fs::read(
-        checkpoint_dir.join(WORKSPACE_MANIFEST_EVIDENCE_FILE),
-    )?)?;
-    let persisted_ref: WorkspaceRefV1 = serde_json::from_slice(&std::fs::read(
-        checkpoint_dir.join(WORKSPACE_REF_EVIDENCE_FILE),
-    )?)?;
+    // The outcome validation result references the exact outcome evidence.
+    let outcome_artifact = bundle
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.kind == "harness-outcome")
+        .ok_or_else(|| anyhow::anyhow!("bundle carries no harness-outcome artifact"))?;
+    let validations: Vec<&ValidationResult> = after
+        .validation_results
+        .iter()
+        .filter(|validation| validation.result_id == "val-slice-b-step-2")
+        .collect();
+    anyhow::ensure!(
+        validations.len() == 1,
+        "after-state must carry exactly one STEP2 validation result"
+    );
+    let validation_evidence = validations[0]
+        .evidence
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("STEP2 validation carries no evidence reference"))?;
+    anyhow::ensure!(
+        validation_evidence.kind == PortableRefKind::Validation
+            && validation_evidence.uri == OUTCOME_EVIDENCE_FILE
+            && validation_evidence.digest.as_deref() == Some(outcome_artifact.digest.as_str()),
+        "STEP2 validation evidence does not bind the persisted outcome artifact"
+    );
+    // The replacement workspace provenance must verify mutually: strict
+    // parses, the ref authenticates the manifest, and both agree with the
+    // handoff's logical workspace and pinned revision (no physical path).
+    let persisted_manifest = WorkspaceManifestV1::parse_json(
+        &std::fs::read_to_string(checkpoint_dir.join(WORKSPACE_MANIFEST_EVIDENCE_FILE))
+            .map_err(|e| anyhow::anyhow!("workspace manifest evidence missing: {e}"))?,
+    )?;
+    let persisted_ref = WorkspaceRefV1::parse_json(
+        &std::fs::read_to_string(checkpoint_dir.join(WORKSPACE_REF_EVIDENCE_FILE))
+            .map_err(|e| anyhow::anyhow!("workspace ref evidence missing: {e}"))?,
+    )?;
     persisted_ref.verify_manifest_attestation(&persisted_manifest)?;
     anyhow::ensure!(
-        persisted_manifest.workspace_id == handoff.workspace_remap.workspace_id,
+        persisted_ref.base_revision == persisted_manifest.base_revision,
+        "workspace ref base revision disagrees with the manifest"
+    );
+    anyhow::ensure!(
+        persisted_manifest.workspace_id == handoff.workspace_remap.workspace_id
+            && persisted_ref.workspace_id == handoff.workspace_remap.workspace_id,
         "replacement workspace names a different logical workspace"
     );
     anyhow::ensure!(
@@ -916,12 +1306,21 @@ fn verify_terminal_evidence(
         "replacement workspace is not pinned at the handoff revision"
     );
     anyhow::ensure!(
-        persisted_ref.head_revision.as_deref() == Some(persisted_manifest.base_revision.as_str()),
+        persisted_ref.head_revision.as_deref()
+            == Some(handoff.workspace_remap.allowed_head_revision.as_str()),
         "replacement workspace ref does not carry the acquired revision"
     );
     anyhow::ensure!(
-        persisted_manifest.repo_identity == handoff.workspace_manifest.repo_identity,
+        persisted_manifest.repo_identity == handoff.workspace_manifest.repo_identity
+            && persisted_ref.repo_identity == handoff.workspace_manifest.repo_identity,
         "replacement workspace names a different repository identity"
+    );
+    anyhow::ensure!(
+        persisted_manifest.adapter == AdapterKind::GitWorktree
+            && persisted_ref.adapter == AdapterKind::GitWorktree
+            && persisted_manifest.adapter_revision == ADAPTER_REVISION
+            && persisted_ref.adapter_revision == ADAPTER_REVISION,
+        "replacement workspace carries a different adapter identity"
     );
     // A replay must never re-import an after-state that regains authority the
     // handoff did not have.
@@ -938,6 +1337,26 @@ fn build_portable_state(
     journal_entry: &JournalEntryV1,
 ) -> PortableWorkState {
     let t = FIXED_TIME.to_string();
+    // The recorded policy digest is the digest of the ONE policy derived from
+    // this snapshot: identity is bound to the enforced fields, not a literal.
+    let mut authority = AuthoritySnapshot {
+        authority: AuthorityLevel::Execute,
+        allowed_paths: vec![INSPECTED_FILE.to_string()],
+        forbidden_paths: vec![
+            "Cargo.toml".to_string(),
+            "Cargo.lock".to_string(),
+            ".github/".to_string(),
+        ],
+        allow_dependency_changes: false,
+        max_files_changed: Some(1),
+        max_lines_changed: Some(4),
+        policy_digest: None,
+    };
+    authority.policy_digest = Some(
+        derive_effective_policy(&authority)
+            .expect("fixture authority derives one valid policy")
+            .digest(),
+    );
     PortableWorkState {
         schema_version: PORTABLE_WORK_STATE_SCHEMA_VERSION,
         work: WorkIdentity {
@@ -1048,19 +1467,7 @@ fn build_portable_state(
         validation_results: vec![],
         review_results: vec![],
         failures: vec![],
-        authority: AuthoritySnapshot {
-            authority: AuthorityLevel::Execute,
-            allowed_paths: vec![INSPECTED_FILE.to_string()],
-            forbidden_paths: vec![
-                "Cargo.toml".to_string(),
-                "Cargo.lock".to_string(),
-                ".github/".to_string(),
-            ],
-            allow_dependency_changes: false,
-            max_files_changed: Some(1),
-            max_lines_changed: Some(4),
-            policy_digest: Some(sha256_hex(b"lite.continuation.slice-b.policy.v1")),
-        },
+        authority,
         execution_history: vec![ExecutionProvenance {
             execution_id: "run-continuation-slice-b-1".to_string(),
             provider: None,
@@ -1397,91 +1804,66 @@ fn refusal(mut result: Value, outcome: &str, diagnostics: Vec<String>) -> (i32, 
     (3, result)
 }
 
-/// Whether a repository-relative `path` lies under an authority `pattern`.
-/// Patterns are the existing path forms (`src/bucket.rs`, `docs/**`,
-/// `Cargo.toml`); `**` is a suffix wildcard.
-fn path_pattern_covers(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.replace('\\', "/");
-    let path = path.replace('\\', "/");
-    let prefix = pattern
-        .trim_end_matches("/**")
-        .trim_end_matches('*')
-        .trim_end_matches('/');
-    prefix.is_empty() || path == prefix || path.starts_with(&format!("{prefix}/"))
-}
-
 /// Every non-scope restriction the resumed operation must satisfy BEFORE any
-/// effect. Fields the existing NodeRunner policy gate does not enforce are
-/// checked here and refuse closed instead of being silently dropped.
-fn authority_envelope_check(authority: &AuthoritySnapshot, artifact: &str) -> anyhow::Result<()> {
+/// effect, derived from ONE effective policy. The policy digest must bind
+/// exactly that policy (not merely look like a SHA-256), the artifact must be
+/// allowed and not forbidden, and a finite file budget must be able to cover
+/// the declared effect surface.
+fn authority_envelope_check(
+    authority: &AuthoritySnapshot,
+    artifact: &str,
+) -> anyhow::Result<EffectiveAuthorityPolicy> {
+    let policy = derive_effective_policy(authority)?;
+    policy.verify_identity(authority)?;
+    let artifact = continuation::normalize_authority_pattern(artifact)?;
     anyhow::ensure!(
-        !authority.allowed_paths.is_empty(),
-        "authority allows no path; a process-exec step cannot be bounded"
-    );
-    let policy_digest = authority
-        .policy_digest
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("authority carries no policy digest"))?;
-    anyhow::ensure!(
-        policy_digest.len() == 64
-            && policy_digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "authority policy digest is not a lowercase SHA-256"
-    );
-    anyhow::ensure!(
-        authority
+        policy
             .allowed_paths
             .iter()
-            .any(|p| path_pattern_covers(p, artifact)),
+            .any(|pattern| path_pattern_covers(pattern, &artifact)),
         "artifact {artifact:?} is outside allowed_paths {:?}",
-        authority.allowed_paths
+        policy.allowed_paths
     );
-    for allowed in &authority.allowed_paths {
-        for forbidden in &authority.forbidden_paths {
-            anyhow::ensure!(
-                !path_pattern_covers(forbidden, allowed),
-                "allowed path {allowed:?} is forbidden by {forbidden:?}"
-            );
-        }
-    }
-    if !authority.allow_dependency_changes {
-        for dependency in ["Cargo.toml", "Cargo.lock"] {
-            anyhow::ensure!(
-                !authority
-                    .allowed_paths
-                    .iter()
-                    .any(|p| path_pattern_covers(p, dependency)),
-                "dependency file {dependency} is allowed while dependency changes are forbidden"
-            );
-            anyhow::ensure!(
-                authority
-                    .forbidden_paths
-                    .iter()
-                    .any(|f| path_pattern_covers(f, dependency)),
-                "dependency changes are forbidden but {dependency} is not forbidden"
-            );
-        }
-    }
-    if let Some(max_files) = authority.max_files_changed {
+    anyhow::ensure!(
+        !policy
+            .forbidden_paths
+            .iter()
+            .any(|pattern| path_pattern_covers(pattern, &artifact)),
+        "artifact {artifact:?} is forbidden"
+    );
+    if let Some(max_files) = policy.max_files_changed {
+        // The bounded step consumes at least the verified artifact, so a zero
+        // budget is unsatisfiable and is refused before the durable claim.
         anyhow::ensure!(
-            authority.allowed_paths.len() <= max_files,
-            "{} allowed paths exceed max_files_changed {max_files}",
-            authority.allowed_paths.len()
+            max_files >= 1,
+            "max_files_changed {max_files} cannot cover the declared effect surface"
         );
     }
-    // max_lines_changed is enforced against the actual post-effect workspace
-    // diff; there is no honest pre-effect measurement of it.
-    Ok(())
+    // RESIDUAL RISK, documented rather than papered over: the process-exec
+    // contract exposes no filesystem sandbox, so a finite max_files_changed /
+    // max_lines_changed cannot be enforced against arbitrary child writes
+    // BEFORE they occur. Disposition chosen here: (a) bind the complete policy
+    // (allowed/forbidden paths, dependency permission, budgets, digest) to the
+    // permit and the declared effect surface before the child; (b) refuse when
+    // the declared surface cannot fit the budget; (c) keep the post-effect
+    // audit as defense in depth and classify any violation as uncertain. This
+    // is NOT prevention. The equal-authority success case is preserved because
+    // the fixture adapter's declared effect surface performs no workspace
+    // writes: only the fixed marker channel writes, and it is excluded from
+    // the audit.
+    Ok(policy)
 }
 
-/// Post-effect enforcement of the accepted authority against the actual
-/// workspace: changed paths, file count, line count and dependency changes.
+/// Post-effect enforcement (defense in depth only) of the SAME effective
+/// policy against the actual workspace: changed paths, file count, line count
+/// and dependency changes.
 fn verify_workspace_within_authority(
     worktree: &Path,
     base_revision: &str,
     authority: &AuthoritySnapshot,
 ) -> anyhow::Result<()> {
+    let policy = derive_effective_policy(authority)?;
+    policy.verify_identity(authority)?;
     let status = git(
         worktree,
         &["status", "--porcelain", "--untracked-files=all"],
@@ -1495,28 +1877,28 @@ fn verify_workspace_within_authority(
         .collect();
     for path in &changed {
         anyhow::ensure!(
-            authority
+            policy
                 .allowed_paths
                 .iter()
                 .any(|allowed| path_pattern_covers(allowed, path)),
             "changed path {path:?} is outside allowed_paths"
         );
         anyhow::ensure!(
-            !authority
+            !policy
                 .forbidden_paths
                 .iter()
                 .any(|forbidden| path_pattern_covers(forbidden, path)),
             "changed path {path:?} is forbidden"
         );
     }
-    if let Some(max_files) = authority.max_files_changed {
+    if let Some(max_files) = policy.max_files_changed {
         anyhow::ensure!(
             changed.len() <= max_files,
             "{} files changed exceed max_files_changed {max_files}",
             changed.len()
         );
     }
-    if !authority.allow_dependency_changes {
+    if !policy.allow_dependency_changes {
         for path in &changed {
             for dependency in ["Cargo.toml", "Cargo.lock"] {
                 anyhow::ensure!(
@@ -1538,7 +1920,7 @@ fn verify_workspace_within_authority(
             Some(added + deleted)
         })
         .sum();
-    if let Some(max_lines) = authority.max_lines_changed {
+    if let Some(max_lines) = policy.max_lines_changed {
         anyhow::ensure!(
             lines_changed <= max_lines,
             "{lines_changed} lines changed exceed max_lines_changed {max_lines}"
@@ -1558,12 +1940,13 @@ fn permitted_capabilities(level: AuthorityLevel) -> &'static [&'static str] {
     }
 }
 
-/// Local policy derived from the accepted authority snapshot: a level that
-/// cannot apply loses the writable scope, not just a label.
-fn restrictions_for(level: AuthorityLevel, authority: &AuthoritySnapshot) -> LocalRestrictions {
+/// Local policy derived from the ONE effective authority policy: the
+/// forbidden set is the policy's, and a level that cannot apply (or a policy
+/// with no allowed path) loses the writable scope, not just a label.
+fn restrictions_for(level: AuthorityLevel, policy: &EffectiveAuthorityPolicy) -> LocalRestrictions {
     let mut effective = restrictions();
-    effective.forbidden_paths = authority.forbidden_paths.clone();
-    if !level.can_apply() {
+    effective.forbidden_paths = policy.forbidden_paths.clone();
+    if !level.can_apply() || policy.allowed_paths.is_empty() {
         effective.writable_scopes.clear();
     }
     effective
@@ -1576,9 +1959,27 @@ fn authority_profile_for(
     authority: &AuthoritySnapshot,
 ) -> anyhow::Result<AuthorityProfile> {
     let manifest = node_manifest(PROTOCOL_NODE_ID);
-    let local = restrictions_for(level, authority);
+    let policy = derive_effective_policy(authority)?;
+    let local = restrictions_for(level, &policy);
     let snapshot = resolve_effective(&manifest, &local, FIXED_TIME.to_string())?;
     Ok(map_lite_authority(level, &snapshot, ExecutionClass::Deterministic).authority)
+}
+
+/// Install a deliberately invalid state and re-seal only the handoff document
+/// digest: the recorded state digest is left stale so `verify()` must refuse
+/// the state instead of accepting it.
+fn reseal_handoff_with_unverified_state(handoff: &mut SliceBHandoff, state: PortableWorkState) {
+    handoff.portable_state = state;
+    reseal_handoff(handoff);
+}
+
+/// Recompute a snapshot's policy digest so it binds the mutated policy.
+fn rebind_policy_digest(authority: &mut AuthoritySnapshot) {
+    authority.policy_digest = Some(
+        derive_effective_policy(authority)
+            .expect("mutated authority derives a policy")
+            .digest(),
+    );
 }
 
 fn make_dir_link(target: &Path, link: &Path) -> anyhow::Result<()> {
@@ -1682,6 +2083,122 @@ fn verify_failure_evidence(
         "failure evidence belongs to a different handoff"
     );
     Ok(evidence)
+}
+
+/// Effect state accumulated after the durable claim, consumed by the single
+/// post-claim finalizer.
+#[derive(Debug, Default)]
+struct PostClaimTracking {
+    adapter_calls: usize,
+    adapter_executions: usize,
+    journal_entries: usize,
+    workspace_created: bool,
+    child_attempt: Option<ChildAttempt>,
+}
+
+impl PostClaimTracking {
+    /// Known-no-effect requires no adapter call and no child start. Anything
+    /// else -- workspace acquisition, a measured/uncertain child, or
+    /// unreadable marker evidence -- is uncertain.
+    fn classification(&self) -> (&'static str, bool) {
+        let no_effect = self.adapter_calls == 0
+            && !self.workspace_created
+            && matches!(&self.child_attempt, None | Some(ChildAttempt::KnownNoStart));
+        if no_effect {
+            ("refusal-before-execution", false)
+        } else {
+            ("post-start-uncertain", true)
+        }
+    }
+
+    fn child_starts(&self) -> usize {
+        match &self.child_attempt {
+            Some(ChildAttempt::KnownStarts(starts)) => *starts,
+            _ => 0,
+        }
+    }
+}
+
+/// The ONE finalizer for every ordinary post-claim exit. It preserves the
+/// failure durably; if persistence itself fails it never launders the attempt
+/// into a known-no-effect and never enables a retry (the claim stays
+/// in-progress/uncertain).
+fn finalize_claimed_failure(
+    inputs: &WorkerBInputs,
+    handoff: &SliceBHandoff,
+    key: &str,
+    run_id: &str,
+    mut result: Value,
+    tracked: &PostClaimTracking,
+    error: anyhow::Error,
+) -> (i32, Value) {
+    let error_text = format!("{error:#}");
+    let (effect_class, uncertain) = tracked.classification();
+    let child_starts = tracked.child_starts();
+    if result["outcome"].is_null() {
+        result["outcome"] = json!("claimed-step-failed");
+    }
+    result["effectClass"] = json!(if uncertain {
+        "effect-outcome-uncertain"
+    } else {
+        "refusal-before-execution"
+    });
+    result["effectOutcomeUncertain"] = json!(uncertain);
+    result["adapterExecutions"] = json!(tracked.adapter_executions);
+    result["childExecutions"] = match &tracked.child_attempt {
+        Some(ChildAttempt::Uncertain(_)) => json!(null),
+        Some(ChildAttempt::KnownStarts(starts)) => json!(starts),
+        Some(ChildAttempt::KnownNoStart) | None => json!(0),
+    };
+    result["childStartEvidence"] = json!(match &tracked.child_attempt {
+        None => "not-attempted".to_string(),
+        Some(attempt) => format!("{attempt:?}"),
+    });
+    result["diagnostics"] = json!([error_text]);
+    let persisted = write_failure_evidence(
+        &inputs.checkpoint_dir,
+        handoff,
+        effect_class,
+        child_starts,
+        tracked.adapter_executions,
+        tracked.journal_entries,
+        &error_text,
+    )
+    .and_then(|evidence| {
+        record_failed(
+            &inputs.source,
+            key,
+            run_id,
+            &format!("{effect_class}:{child_starts}:{}", evidence.evidence_digest),
+        )?;
+        Ok(evidence)
+    });
+    match persisted {
+        Ok(evidence) => {
+            result["priorFailure"] = serde_json::to_value(&evidence).unwrap_or(Value::Null);
+            result["terminalEvidence"] = json!(
+                claim_entry(&inputs.source, key)
+                    .ok()
+                    .flatten()
+                    .and_then(|entry| entry.proposal_id)
+            );
+        }
+        Err(persist_error) => {
+            // No terminal record we can prove: the durable claim stays
+            // in-progress/uncertain and a retry is impossible.
+            result["outcome"] = json!("failure-record-uncertain");
+            result["effectOutcomeUncertain"] = json!(true);
+            result["effectClass"] = json!("effect-outcome-uncertain");
+            result["failureRecordError"] = json!(format!("{persist_error:#}"));
+            result["terminalEvidence"] = json!(
+                claim_entry(&inputs.source, key)
+                    .ok()
+                    .flatten()
+                    .and_then(|entry| entry.proposal_id)
+            );
+        }
+    }
+    (3, result)
 }
 
 async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
@@ -1893,14 +2410,19 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         "equal"
     });
     // Every non-scope restriction is checked here, before the claim or any
-    // effect; an unenforceable/unsatisfied envelope refuses closed.
-    if let Err(error) = authority_envelope_check(&resume_authority, INSPECTED_FILE) {
-        return Ok(refusal(
-            result,
-            "authority-restriction-unsatisfied",
-            vec![format!("{error:#}")],
-        ));
-    }
+    // effect; an unenforceable/unsatisfied envelope refuses closed. The
+    // returned policy is the ONE policy the permit and effect are bound to.
+    let effective_policy = match authority_envelope_check(&resume_authority, INSPECTED_FILE) {
+        Ok(policy) => policy,
+        Err(error) => {
+            return Ok(refusal(
+                result,
+                "authority-restriction-unsatisfied",
+                vec![format!("{error:#}")],
+            ));
+        }
+    };
+    result["effectivePolicyDigest"] = json!(effective_policy.digest());
     let recorded_level = handoff.portable_state.authority.authority;
     let resumed_level = resume_authority.authority;
     let declared_profile =
@@ -2071,7 +2593,7 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         let substituted = std::cell::Cell::new(false);
         let attempt_parent = parent.clone();
         let attempt_target = target.clone();
-        let creation = create_and_validate_remap_root_with_hook(
+        let creation = create_and_validate_remap_root_pinned_with_hook(
             &resolved_remap,
             &handoff.workspace_remap.allowed_root_prefix,
             || {
@@ -2087,13 +2609,14 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         result["raceLinkPath"] = json!(parent.to_string_lossy());
         creation
     } else {
-        create_and_validate_remap_root(
+        create_and_validate_remap_root_pinned_with_hook(
             &resolved_remap,
             &handoff.workspace_remap.allowed_root_prefix,
+            || {},
         )
     };
-    let remap_root = match remap_creation {
-        Ok(path) => path,
+    let (remap_root, pinned_remap) = match remap_creation {
+        Ok(pair) => pair,
         Err(error) => {
             return Ok(refusal(
                 result,
@@ -2102,6 +2625,32 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
             ));
         }
     };
+
+    // Deterministic acquisition-boundary substitution hook: swap the remap
+    // root after the helper completed and before WorkspaceAdapter::acquire.
+    // The pin must either deny the swap (Windows share-deny) or the identity
+    // check must refuse before the adapter is called (Unix).
+    if std::env::var(ENV_SWAP_ACQUIRE).as_deref() == Ok("1") {
+        let target = PathBuf::from(std::env::var(ENV_SWAP_ACQUIRE_TARGET)?);
+        let moved = remap_root.with_extension("slice-b-acquire-moved");
+        let substituted = std::fs::rename(&remap_root, &moved).is_ok()
+            && make_dir_link(&target, &remap_root).is_ok();
+        result["acquireSubstituted"] = json!(substituted);
+        result["acquireMovedPath"] = json!(moved.to_string_lossy());
+        result["acquireLinkPath"] = json!(remap_root.to_string_lossy());
+    }
+    // The trusted boundary is preserved THROUGH acquisition: verify the
+    // pathname still resolves to the pinned identity immediately before the
+    // adapter runs (and again after it returns).
+    if let Err(error) = pinned_remap.verify_unchanged() {
+        return Ok(refusal(
+            result,
+            "workspace-remap-unapproved",
+            vec![format!(
+                "remap boundary changed before acquisition: {error:#}"
+            )],
+        ));
+    }
 
     // ---- 9. Durable claim BEFORE any adapter effect. ----
     let key = claim_key(&handoff.checkpoint_digest, STEP2)?;
@@ -2195,14 +2744,19 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
                 // Claim is durable (Reserved), the executing mark is not.
                 std::process::exit(42);
             }
-            mark_executing(&inputs.source, &key, &run_id)?;
         }
     }
+
+    // ---- Every ordinary exit after the durable claim goes through ONE
+    // finalizer, including the executing mark itself. ----
+    let mut tracked = PostClaimTracking::default();
+    let claimed: anyhow::Result<i32> = async {
+    mark_executing(&inputs.source, &key, &run_id)?;
     if std::env::var(ENV_CRASH_AFTER_MARK).as_deref() == Ok("1") {
-        // Executing mark is durable, the adapter has not run.
+        // Executing mark is durable, the adapter has not run. An abrupt exit
+        // stays uncertain and is never auto-retried.
         std::process::exit(44);
     }
-
     // ---- 10. Recreate the authorized workspace environment at the
     // symlink-safe, revalidated remap root. ----
     let manifest_b = WorkspaceManifestV1 {
@@ -2224,31 +2778,25 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         parent_dir: remap_root.clone(),
         source_repo: inputs.source.clone(),
     };
+    tracked.adapter_calls += 1;
     let acquired = match WorkspaceAdapter::acquire(&adapter, &manifest_b) {
         Ok(acquired) => acquired,
         Err(error) => {
-            let failure = write_failure_evidence(
-                &inputs.checkpoint_dir,
-                &handoff,
-                "refusal-before-execution",
-                0,
-                0,
-                0,
-                &format!("workspace acquisition failed: {error:#}"),
-            )?;
-            record_failed(
-                &inputs.source,
-                &key,
-                &run_id,
-                &format!("refusal-before-execution:0:{}", failure.evidence_digest),
-            )?;
             result["outcome"] = json!("workspace-acquisition-failed");
-            result["effectClass"] = json!("refusal-before-execution");
-            result["effectOutcomeUncertain"] = json!(false);
-            result["priorFailure"] = serde_json::to_value(&failure)?;
-            return Ok((3, result));
+            result["workspaceCreated"] = json!(false);
+            // A failed/ambiguous acquisition may have created a partial
+            // worktree, the workspace parent or the owner lock: never
+            // refusal-before-execution without cleanup and independent proof.
+            return Err(anyhow::anyhow!("workspace acquisition failed: {error:#}"));
         }
     };
+    tracked.workspace_created = true;
+    if let Err(error) = pinned_remap.verify_unchanged() {
+        result["outcome"] = json!("workspace-remap-escape");
+        return Err(anyhow::anyhow!(
+            "remap boundary changed during acquisition: {error:#}"
+        ));
+    }
     anyhow::ensure!(
         acquired.revision == handoff.workspace_remap.allowed_head_revision,
         "resumed workspace revision {} != pinned {}",
@@ -2272,26 +2820,10 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
                     &worktree_root.to_string_lossy(),
                 ],
             );
-            let failure = write_failure_evidence(
-                &inputs.checkpoint_dir,
-                &handoff,
-                "refusal-before-execution",
-                0,
-                0,
-                0,
-                "acquired workspace escaped the approved root and was removed",
-            )?;
-            record_failed(
-                &inputs.source,
-                &key,
-                &run_id,
-                &format!("refusal-before-execution:0:{}", failure.evidence_digest),
-            )?;
             result["outcome"] = json!("workspace-remap-escape");
-            result["effectClass"] = json!("refusal-before-execution");
-            result["effectOutcomeUncertain"] = json!(false);
-            result["priorFailure"] = serde_json::to_value(&failure)?;
-            return Ok((3, result));
+            return Err(anyhow::anyhow!(
+                "acquired workspace escaped the approved root and was removed"
+            ));
         }
     }
     result["workspaceCreated"] = json!(true);
@@ -2303,21 +2835,33 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
     let mut workspace_ref_b = manifest_b.to_reference();
     workspace_ref_b.head_revision = Some(acquired.revision.clone());
     workspace_ref_b.verify_manifest_attestation(&manifest_b)?;
+    // Pre-effect enforcement against the ACTUAL starting workspace: a
+    // workspace that already violates the effective policy is refused before
+    // the child starts. The post-effect audit below stays defense in depth.
+    if let Err(error) = verify_workspace_within_authority(
+        &worktree_root,
+        &handoff.workspace_remap.allowed_head_revision,
+        &resume_authority,
+    ) {
+        result["outcome"] = json!("authority-pre-effect-violation");
+        return Err(anyhow::anyhow!(
+            "workspace violates the effective authority before execution: {error:#}"
+        ));
+    }
 
     // ---- 10. The durable artifact must be intact in the fresh workspace. ----
     let workspace_file = std::fs::read(worktree_root.join(INSPECTED_FILE))?;
     if sha256_hex(&workspace_file) != artifact_digest {
-        return Ok(refusal(
-            result,
-            "artifact-mismatch",
-            vec!["fresh workspace does not carry the recorded artifact bytes".to_string()],
+        result["outcome"] = json!("artifact-mismatch");
+        return Err(anyhow::anyhow!(
+            "fresh workspace does not carry the recorded artifact bytes"
         ));
     }
 
     // ---- 12. Execute the pending step through the REAL protocol adapter
     // using the authority-derived permit and narrowed local policy. ----
     let protocol_harness = ProtocolBridgeHarness::new();
-    let local_restrictions = restrictions_for(resumed_level, &resume_authority);
+    let local_restrictions = restrictions_for(resumed_level, &effective_policy);
     let mut registry = CapabilityRegistry::new();
     registry.declare(
         PROTOCOL_BRIDGE_CAPABILITY,
@@ -2338,11 +2882,20 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         }),
     };
     // The marker channel is rooted in the governed workspace: the worker
-    // writes a fixed file name only if the control file is present there.
+    // records one nonce-bound invocation only if the control file is present
+    // there. Missing/unreadable/corrupt evidence after an attempt is
+    // instrumentation uncertainty, NEVER zero starts.
     enable_marker(&worktree_root);
+    let marker_nonce = control_nonce(&worktree_root);
     let marker_path = workspace_marker(&worktree_root);
     result["markerPath"] = json!(marker_path.to_string_lossy());
-    let marker_before = marker_lines(&marker_path);
+    let marker_before = match read_marker_evidence(&marker_path) {
+        MarkerEvidence::Absent => 0,
+        MarkerEvidence::Records(records) => records.len(),
+        // A corrupt pre-existing marker is not "zero": the worker will refuse
+        // to create its record and the post-run evidence stays uncertain.
+        MarkerEvidence::Uncertain(_) => 0,
+    };
     let (run_result, adapter_executions) = {
         let mut dispatch = HarnessDispatch::new(
             &protocol_harness,
@@ -2354,53 +2907,54 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         let outcome = protocol_harness.run(pending_step, &mut dispatch).await;
         (outcome, dispatch.calls())
     };
-    let child_executions = marker_lines(&marker_path).saturating_sub(marker_before);
+    let error_text = run_result.as_ref().err().map(|error| format!("{error:#}"));
+    let pre_spawn_refusal = error_text
+        .as_deref()
+        .is_some_and(is_typed_pre_spawn_refusal);
+    let attempt = classify_child_attempt(&worktree_root, marker_before, pre_spawn_refusal);
+    tracked.child_attempt = Some(attempt.clone());
+    tracked.adapter_executions = adapter_executions;
+    tracked.journal_entries = runner.journal().len();
     result["adapterExecutions"] = json!(adapter_executions);
-    result["childExecutions"] = json!(child_executions);
+    result["childStartEvidence"] = json!(format!("{attempt:?}"));
+    result["childExecutions"] = match &attempt {
+        ChildAttempt::KnownNoStart => json!(0),
+        ChildAttempt::KnownStarts(starts) => json!(starts),
+        ChildAttempt::Uncertain(_) => json!(null),
+    };
     let outcome = match run_result {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let effect_class = if child_executions > 0 {
-                "post-start-uncertain"
-            } else {
-                "refusal-before-execution"
+        Ok(outcome) => {
+            anyhow::ensure!(
+                matches!(&attempt, ChildAttempt::KnownStarts(n) if *n == 1),
+                "a successful adapter run must be backed by exactly one measured child start, got {attempt:?}"
+            );
+            let records = match read_marker_evidence(&marker_path) {
+                MarkerEvidence::Records(records) => records,
+                other => anyhow::bail!("successful run without marker records: {other:?}"),
             };
-            let error_text = format!("{error:#}");
-            let journal_entries = runner.journal().len();
-            let failure = write_failure_evidence(
-                &inputs.checkpoint_dir,
-                &handoff,
-                effect_class,
-                child_executions,
-                adapter_executions,
-                journal_entries,
-                &error_text,
-            )?;
-            record_failed(
-                &inputs.source,
-                &key,
-                &run_id,
-                &format!(
-                    "{effect_class}:{child_executions}:{}",
-                    failure.evidence_digest
-                ),
-            )?;
+            anyhow::ensure!(
+                records
+                    .last()
+                    .is_some_and(|record| record.nonce == marker_nonce),
+                "marker record is not bound to this invocation's control nonce"
+            );
+            anyhow::ensure!(
+                records
+                    .last()
+                    .is_some_and(|record| record.pid != std::process::id()),
+                "marker pid is the orchestrating worker, not the executed child"
+            );
+            outcome
+        }
+        Err(error) => {
             result["outcome"] = json!("adapter-failed");
-            // Only a started child can have produced an uncertain effect. An
-            // empty journal alone proves nothing; the marker does.
-            result["effectClass"] = json!(if child_executions > 0 {
-                "child-executed-response-rejected"
-            } else {
-                "refusal-before-execution"
-            });
-            result["effectOutcomeUncertain"] = json!(child_executions > 0);
-            result["priorFailure"] = serde_json::to_value(&failure)?;
-            result["diagnostics"] = json!([error_text]);
-            let terminal = claim_entry(&inputs.source, &key)?.and_then(|entry| entry.proposal_id);
-            result["terminalEvidence"] = json!(terminal);
-            return Ok((3, result));
+            return Err(error);
         }
     };
+
+    // The successful adapter run above is backed by exactly one measured
+    // nonce-bound child record; every later failure is therefore post-start.
+    let measured_child_starts = 1usize;
 
     // ---- 12. Verify the ACTUAL outcome, output, journal and correlation. ----
     outcome.verify()?;
@@ -2437,30 +2991,11 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         &handoff.workspace_remap.allowed_head_revision,
         &resume_authority,
     ) {
-        let failure = write_failure_evidence(
-            &inputs.checkpoint_dir,
-            &handoff,
-            "post-start-uncertain",
-            child_executions,
-            adapter_executions,
-            runner.journal().len(),
-            &format!("{error:#}"),
-        )?;
-        record_failed(
-            &inputs.source,
-            &key,
-            &run_id,
-            &format!(
-                "post-start-uncertain:{child_executions}:{}",
-                failure.evidence_digest
-            ),
-        )?;
+        tracked.journal_entries = runner.journal().len();
         result["outcome"] = json!("authority-post-effect-violation");
-        result["effectClass"] = json!("child-executed-response-rejected");
-        result["effectOutcomeUncertain"] = json!(true);
-        result["priorFailure"] = serde_json::to_value(&failure)?;
-        result["diagnostics"] = json!([format!("{error:#}")]);
-        return Ok((3, result));
+        return Err(anyhow::anyhow!(
+            "post-effect authority violation after a measured child start ({measured_child_starts}): {error:#}"
+        ));
     }
 
     if std::env::var(ENV_CRASH_AFTER_ADAPTER).as_deref() == Ok("1") {
@@ -2545,7 +3080,7 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         &artifacts,
         &started_at,
         &resume_authority,
-    );
+    )?;
     anyhow::ensure!(
         after.authority == resume_authority,
         "after-state authority is not the accepted resumed authority"
@@ -2582,16 +3117,32 @@ async fn worker_b_main() -> anyhow::Result<(i32, Value)> {
         // an uncertain in-progress state and refuse to re-execute.
         std::process::exit(45);
     }
+    // Re-read the EXACT persisted bytes and run the full semantic terminal
+    // verifier against them and the expected terminal bundle digest BEFORE
+    // recording completion. A missing/duplicate STEP2 or any semantic failure
+    // therefore leaves no completed terminal claim.
+    let expected_terminal = format!("outcome:completed:{}", bundle.bundle_digest);
+    verify_terminal_evidence(&inputs.checkpoint_dir, &handoff, &expected_terminal)
+        .map_err(|error| anyhow::anyhow!("pre-completion terminal verification failed: {error:#}"))?;
     record_completed(&inputs.source, &key, &run_id, &bundle.bundle_digest)?;
     let terminal = claim_entry(&inputs.source, &key)?.and_then(|entry| entry.proposal_id);
     result["terminalEvidence"] = json!(terminal);
     result["afterStateDigest"] = json!(after_digest);
     result["afterStateStep2"] = json!("completed");
+    result["afterStateAuthority"] = json!(after.authority.authority.to_string());
     result["evidenceBundleDigest"] = json!(bundle.bundle_digest);
     result["outcome"] = json!("completed");
     result["effectClass"] = json!("durable-completed");
     result["effectOutcomeUncertain"] = json!(false);
-    Ok((0, result))
+    Ok(0)
+    }
+    .await;
+    match claimed {
+        Ok(code) => Ok((code, result)),
+        Err(error) => Ok(finalize_claimed_failure(
+            &inputs, &handoff, &key, &run_id, result, &tracked, error,
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2780,6 +3331,17 @@ fn reseal_handoff(handoff: &mut SliceBHandoff) {
     handoff.checkpoint_digest = handoff.compute_digest().expect("handoff digest recomputes");
 }
 
+/// Replace the embedded portable state and re-seal every dependent binding
+/// (state digest, A's checkpoint binding and the handoff's own digest).
+fn reseal_handoff_with_state(handoff: &mut SliceBHandoff, state: &PortableWorkState) {
+    handoff.portable_state = state.clone();
+    handoff.portable_state_digest =
+        portable_state::state_digest(state).expect("portable state digest");
+    handoff.harness_a.portable_state_digest = handoff.portable_state_digest.clone();
+    handoff.harness_a.content_digest = Some(handoff.harness_a.compute_digest());
+    reseal_handoff(handoff);
+}
+
 /// Worker A completes and seals the handoff; its workspace is already gone.
 fn completed_handoff() -> (Sandbox, Value) {
     let sandbox = Sandbox::new();
@@ -2846,6 +3408,15 @@ fn cross_process_continuation_native_to_protocol() {
     assert_eq!(b["protocolHarnessId"], PROTOCOL_HARNESS_ID);
     assert_eq!(b["protocolRevision"], PROTOCOL_REVISION);
     assert_eq!(
+        b["effectivePolicyDigest"],
+        json!(
+            derive_effective_policy(&handoff.portable_state.authority)
+                .expect("effective policy derives")
+                .digest()
+        ),
+        "the recorded policy digest is bound to the derived enforcement policy"
+    );
+    assert_eq!(
         b["portableStateDigest"].as_str(),
         Some(handoff.portable_state_digest.as_str())
     );
@@ -2904,8 +3475,13 @@ fn cross_process_continuation_native_to_protocol() {
     assert_eq!(b["afterStateDigest"], json!(after_digest.clone()));
     assert_eq!(after.repository.local_path, None);
     assert_eq!(
-        after.authority, handoff.portable_state.authority,
-        "equal-authority continuation persists the accepted (equal) snapshot"
+        after.authority.authority, handoff.portable_state.authority.authority,
+        "equal-authority continuation persists the accepted (equal) level"
+    );
+    assert_eq!(
+        derive_effective_policy(&after.authority).expect("after policy"),
+        derive_effective_policy(&handoff.portable_state.authority).expect("handoff policy"),
+        "equal-authority continuation persists the accepted (equal) policy"
     );
     assert_eq!(after.authority.authority, AuthorityLevel::Execute);
     for step in [STEP1, STEP2] {
@@ -3003,7 +3579,44 @@ struct AdapterCaseResult {
     error: Option<String>,
     calls: usize,
     journal_entries: usize,
-    child_starts: usize,
+    child_starts: MarkerEvidence,
+}
+
+impl AdapterCaseResult {
+    /// Known child-start count. Absence is zero ONLY when the adapter error is
+    /// a typed pre-spawn refusal; any instrumentation uncertainty fails closed.
+    fn known_child_starts(&self) -> usize {
+        match &self.child_starts {
+            MarkerEvidence::Records(records) => records.len(),
+            MarkerEvidence::Absent => {
+                if self
+                    .error
+                    .as_deref()
+                    .is_some_and(is_typed_pre_spawn_refusal)
+                {
+                    0
+                } else {
+                    panic!(
+                        "absent marker evidence cannot prove zero child starts: {:?}",
+                        self.error
+                    )
+                }
+            }
+            MarkerEvidence::Uncertain(reason) => {
+                panic!("marker instrumentation is uncertain: {reason}")
+            }
+        }
+    }
+
+    /// Known-no-effect requires BOTH a typed pre-spawn refusal and absent
+    /// marker evidence; instrumentation uncertainty is never no-effect.
+    fn is_known_no_effect(&self) -> bool {
+        matches!(&self.child_starts, MarkerEvidence::Absent)
+            && self
+                .error
+                .as_deref()
+                .is_some_and(is_typed_pre_spawn_refusal)
+    }
 }
 
 async fn run_protocol_case_in(
@@ -3033,7 +3646,7 @@ async fn run_protocol_case_in(
         error: result.err().map(|error| format!("{error:#}")),
         calls,
         journal_entries: runner.journal().len(),
-        child_starts: marker_lines(&workspace_marker(root)),
+        child_starts: bind_marker_evidence(root),
     }
 }
 
@@ -3047,11 +3660,11 @@ async fn run_protocol_case(mode: &str, capability: &str, exe: Option<String>) ->
 #[tokio::test]
 async fn adversarial_01_unsupported_capability_refuses_before_execution() {
     let case = run_protocol_case("echo", "harness.native.inspect", None).await;
-    let error = case.error.expect("must refuse");
+    let error = case.error.clone().expect("must refuse");
     assert!(error.contains("outside its declaration"), "{error}");
     assert_eq!(case.calls, 0, "no governed call may be issued");
     assert_eq!(case.journal_entries, 0);
-    assert_eq!(case.child_starts, 0, "no child may start");
+    assert_eq!(case.known_child_starts(), 0, "no child may start");
 }
 
 #[tokio::test]
@@ -3061,17 +3674,17 @@ async fn adversarial_02_wrong_executable_refuses_before_execution() {
         .to_string_lossy()
         .into_owned();
     let case = run_protocol_case("echo", PROTOCOL_BRIDGE_CAPABILITY, Some(other)).await;
-    let error = case.error.expect("must refuse");
+    let error = case.error.clone().expect("must refuse");
     assert!(error.contains("not allowlisted"), "{error}");
     assert_eq!(case.calls, 1, "the governed call was attempted");
     assert_eq!(case.journal_entries, 0);
-    assert_eq!(case.child_starts, 0, "the executable never started");
+    assert_eq!(case.known_child_starts(), 0, "the executable never started");
 }
 
 #[tokio::test]
 async fn adversarial_03_malformed_response_is_rejected_after_child_execution() {
     let case = run_protocol_case("malformed", PROTOCOL_BRIDGE_CAPABILITY, None).await;
-    let error = case.error.expect("must refuse");
+    let error = case.error.clone().expect("must refuse");
     assert!(
         error.contains("protocol response") || error.contains("response"),
         "{error}"
@@ -3082,7 +3695,8 @@ async fn adversarial_03_malformed_response_is_rejected_after_child_execution() {
         "a rejected response is never journaled as success"
     );
     assert_eq!(
-        case.child_starts, 1,
+        case.known_child_starts(),
+        1,
         "the child DID execute; an empty journal is not proof of zero effects"
     );
 }
@@ -3090,41 +3704,41 @@ async fn adversarial_03_malformed_response_is_rejected_after_child_execution() {
 #[tokio::test]
 async fn adversarial_04_wrong_request_identity_is_rejected() {
     let case = run_protocol_case("wrong-id", PROTOCOL_BRIDGE_CAPABILITY, None).await;
-    let error = case.error.expect("must refuse");
+    let error = case.error.clone().expect("must refuse");
     assert!(error.contains("requestId"), "{error}");
     assert_eq!(case.calls, 1);
     assert_eq!(case.journal_entries, 0);
-    assert_eq!(case.child_starts, 1);
+    assert_eq!(case.known_child_starts(), 1);
 }
 
 #[tokio::test]
 async fn adversarial_05_wrong_correlation_identity_is_rejected() {
     let case = run_protocol_case("wrong-correlation", PROTOCOL_BRIDGE_CAPABILITY, None).await;
-    let error = case.error.expect("must refuse");
+    let error = case.error.clone().expect("must refuse");
     assert!(error.contains("correlationId"), "{error}");
     assert_eq!(case.calls, 1);
     assert_eq!(case.journal_entries, 0);
-    assert_eq!(case.child_starts, 1);
+    assert_eq!(case.known_child_starts(), 1);
 }
 
 #[tokio::test]
 async fn adversarial_06_wrong_step_identity_is_rejected() {
     let case = run_protocol_case("wrong-step", PROTOCOL_BRIDGE_CAPABILITY, None).await;
-    let error = case.error.expect("must refuse");
+    let error = case.error.clone().expect("must refuse");
     assert!(error.contains("stepId"), "{error}");
     assert_eq!(case.calls, 1);
     assert_eq!(case.journal_entries, 0);
-    assert_eq!(case.child_starts, 1);
+    assert_eq!(case.known_child_starts(), 1);
 }
 
 #[tokio::test]
 async fn adversarial_07_wrong_harness_revision_is_rejected() {
     let case = run_protocol_case("wrong-revision", PROTOCOL_BRIDGE_CAPABILITY, None).await;
-    let error = case.error.expect("must refuse");
+    let error = case.error.clone().expect("must refuse");
     assert!(error.contains("harnessRevision"), "{error}");
     assert_eq!(case.calls, 1);
     assert_eq!(case.journal_entries, 0);
-    assert_eq!(case.child_starts, 1);
+    assert_eq!(case.known_child_starts(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -3440,7 +4054,7 @@ fn adversarial_15_interrupted_adapter_process_records_failure() {
     assert_eq!(first["outcome"], "adapter-failed", "{first}");
     assert_eq!(first["adapterExecutions"], 1);
     assert_eq!(first["childExecutions"], 1);
-    assert_eq!(first["effectClass"], "child-executed-response-rejected");
+    assert_eq!(first["effectClass"], "effect-outcome-uncertain");
     assert_eq!(first["effectOutcomeUncertain"], true);
     let marker_after = marker_lines(&remap_marker(&sandbox));
     assert_eq!(marker_after, 1);
@@ -3500,15 +4114,18 @@ async fn marker_control_outside_workspace_is_inert() {
     enable_marker(outside.path());
     let case = run_protocol_case_in(root.path(), "echo", PROTOCOL_BRIDGE_CAPABILITY, None).await;
     assert!(case.error.is_none(), "{:?}", case.error);
-    assert_eq!(
-        case.child_starts, 0,
-        "an outside control file must not enable the marker"
+    assert!(
+        matches!(&case.child_starts, MarkerEvidence::Absent),
+        "an outside control file must not enable the marker: {:?}",
+        case.child_starts
     );
     assert!(!workspace_marker(root.path()).exists());
     assert!(!workspace_marker(outside.path()).exists());
 }
 
-/// A link placed at the fixed marker path is refused, never followed.
+/// A link placed at the fixed marker path is refused, never followed. The
+/// worker terminates before processing the request, and that failure is
+/// instrumentation uncertainty -- never a refusal-before-execution.
 #[tokio::test]
 async fn marker_effects_symlink_is_not_followed() {
     let root = tempfile::tempdir().expect("workspace");
@@ -3517,8 +4134,19 @@ async fn marker_effects_symlink_is_not_followed() {
     let effects = workspace_marker(root.path());
     make_dir_link(outside.path(), &effects).expect("link at the marker path");
     let case = run_protocol_case_in(root.path(), "echo", PROTOCOL_BRIDGE_CAPABILITY, None).await;
-    assert!(case.error.is_none(), "{:?}", case.error);
-    assert_eq!(case.child_starts, 0, "a linked marker path is refused");
+    assert!(
+        case.error.is_some(),
+        "the worker must refuse to run without valid instrumentation"
+    );
+    assert!(
+        matches!(&case.child_starts, MarkerEvidence::Uncertain(_)),
+        "a linked marker path is uncertainty: {:?}",
+        case.child_starts
+    );
+    assert!(
+        !case.is_known_no_effect(),
+        "instrumentation failure must not become refusal-before-execution"
+    );
     assert_eq!(
         std::fs::read_dir(outside.path())
             .map(|entries| entries.count())
@@ -3527,6 +4155,64 @@ async fn marker_effects_symlink_is_not_followed() {
         "nothing may be written outside the workspace"
     );
     remove_dir_link(&effects);
+}
+
+/// A marker path that cannot be written (a directory occupies the fixed name)
+/// terminates the worker and is classified as uncertainty.
+#[tokio::test]
+async fn marker_write_failure_is_uncertainty_not_refusal() {
+    let root = tempfile::tempdir().expect("workspace");
+    enable_marker(root.path());
+    std::fs::create_dir(workspace_marker(root.path())).expect("obstruct the marker path");
+    let case = run_protocol_case_in(root.path(), "echo", PROTOCOL_BRIDGE_CAPABILITY, None).await;
+    assert!(case.error.is_some(), "worker must refuse to run");
+    assert!(
+        matches!(&case.child_starts, MarkerEvidence::Uncertain(_)),
+        "{:?}",
+        case.child_starts
+    );
+    assert!(!case.is_known_no_effect());
+}
+
+/// Marker evidence that is corrupt or stale relative to the control nonce is
+/// uncertainty, never zero starts and never a forged start.
+#[test]
+fn corrupt_or_stale_marker_is_uncertain() {
+    let root = tempfile::tempdir().expect("workspace");
+    enable_marker(root.path());
+    let effects = workspace_marker(root.path());
+    std::fs::write(&effects, b"not-a-valid-record\n").expect("corrupt marker");
+    assert!(matches!(
+        bind_marker_evidence(root.path()),
+        MarkerEvidence::Uncertain(_)
+    ));
+    std::fs::write(&effects, b"forged-nonce 4242\n").expect("stale marker");
+    assert!(
+        matches!(
+            bind_marker_evidence(root.path()),
+            MarkerEvidence::Uncertain(_)
+        ),
+        "a record from another invocation is not a start of this one"
+    );
+}
+
+/// End-to-end: a pre-existing marker record (even a well-formed one) blocks
+/// the worker's exclusive create and is never counted as this invocation's
+/// child start.
+#[tokio::test]
+async fn preexisting_marker_record_is_not_a_start() {
+    let root = tempfile::tempdir().expect("workspace");
+    enable_marker(root.path());
+    std::fs::write(workspace_marker(root.path()), b"forged-nonce 4242\n")
+        .expect("pre-existing marker");
+    let case = run_protocol_case_in(root.path(), "echo", PROTOCOL_BRIDGE_CAPABILITY, None).await;
+    assert!(case.error.is_some(), "worker must refuse to append");
+    assert!(
+        matches!(&case.child_starts, MarkerEvidence::Uncertain(_)),
+        "{:?}",
+        case.child_starts
+    );
+    assert!(!case.is_known_no_effect());
 }
 
 /// A valid DOWNGRADE that excludes process execution must refuse before the
@@ -3611,6 +4297,7 @@ fn authority_file_budget_restriction_refuses_before_child() {
     let handoff = parse_handoff(&sandbox.checkpoint_path());
     let mut narrowed = handoff.portable_state.authority.clone();
     narrowed.max_files_changed = Some(0);
+    rebind_policy_digest(&mut narrowed);
     let (code, b) = run_worker_b(
         &sandbox,
         &[(
@@ -3620,6 +4307,79 @@ fn authority_file_budget_restriction_refuses_before_child() {
     );
     assert_eq!(code, 3, "{b}");
     assert_eq!(b["outcome"], "authority-restriction-unsatisfied", "{b}");
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(b["childExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    assert!(
+        claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+            .expect("registry readable")
+            .is_none()
+    );
+}
+
+/// A glob authority path is a real, positive finite-budget case: `src/**`
+/// covers the artifact, the bound policy digest identifies exactly that
+/// policy, and the bounded step completes.
+#[test]
+fn authority_glob_path_with_finite_budget_succeeds() {
+    let (sandbox, _a) = completed_handoff();
+    let mut handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut state = handoff.portable_state.clone();
+    state.authority.allowed_paths = vec!["src/**".to_string()];
+    rebind_policy_digest(&mut state.authority);
+    reseal_handoff_with_state(&mut handoff, &state);
+    let path = sandbox.checkpoint_dir().join("glob_authority.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&handoff).unwrap()).unwrap();
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(ENV_CHECKPOINT, path.to_string_lossy().into_owned())],
+    );
+    assert_eq!(code, 0, "{b}");
+    assert_eq!(b["outcome"], "completed", "{b}");
+    assert_eq!(b["adapterExecutions"], 1);
+    assert_eq!(b["childExecutions"], 1);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 1);
+    assert_eq!(
+        b["effectivePolicyDigest"],
+        json!(
+            derive_effective_policy(&handoff.portable_state.authority)
+                .unwrap()
+                .digest()
+        ),
+        "the recorded policy digest identifies the enforced policy"
+    );
+    let after = portable_state::from_json(
+        &std::fs::read_to_string(sandbox.checkpoint_dir().join(AFTER_STATE_FILE))
+            .expect("after-state"),
+    )
+    .expect("after-state imports");
+    assert_eq!(after.authority.allowed_paths, vec!["src/**".to_string()]);
+}
+
+/// A policy digest that no longer identifies the mutated enforcement policy is
+/// refused before the claim and before any child, even when the mutation is
+/// structurally a narrowing.
+#[test]
+fn authority_policy_digest_must_bind_the_enforced_policy() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut unbound = handoff.portable_state.authority.clone();
+    unbound.max_files_changed = Some(0);
+    // Deliberately keep the OLD digest: it is syntactically valid but does not
+    // bind the policy that would be enforced.
+    assert_eq!(
+        unbound.policy_digest,
+        handoff.portable_state.authority.policy_digest
+    );
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(
+            ENV_RESUME_AUTHORITY,
+            serde_json::to_string(&unbound).unwrap(),
+        )],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "authority-widened", "{b}");
     assert_eq!(b["adapterExecutions"], 0);
     assert_eq!(b["childExecutions"], 0);
     assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
@@ -3674,8 +4434,13 @@ fn authority_assist_continuation_persists_narrowed_authority() {
         .expect("after-state persisted");
     let after = portable_state::from_json(&after_text).expect("after-state imports");
     assert_eq!(
-        after.authority, narrowed,
-        "the accepted snapshot is persisted exactly"
+        after.authority.authority, narrowed.authority,
+        "the accepted level is persisted"
+    );
+    assert_eq!(
+        derive_effective_policy(&after.authority).expect("after policy"),
+        derive_effective_policy(&narrowed).expect("accepted policy"),
+        "the accepted policy is persisted exactly (path lists are sets)"
     );
     assert_eq!(after.authority.authority, AuthorityLevel::Assist);
 
@@ -3859,6 +4624,117 @@ fn remap_creation_boundary_substitution_cannot_escape() {
     }
 }
 
+/// Deterministic substitution of an ANCESTOR of the approved root immediately
+/// before the initial root open. The root identity must have been captured
+/// before the hook, so the open is compared against the authorized identity
+/// rather than a re-resolution of the substituted path. Nothing may be created
+/// outside.
+#[test]
+fn remap_ancestor_substitution_before_initial_open_is_refused() {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let outside = tempfile::tempdir().expect("outside");
+    let outside_target = outside.path().join("approved");
+    std::fs::create_dir_all(&outside_target).expect("outside target");
+    let allowed = sandbox.path().join("approved");
+    std::fs::create_dir_all(&allowed).expect("approved root");
+    let allowed_text = allowed.to_string_lossy().into_owned();
+    let requested = allowed.join("workspaces");
+    let resolved = resolve_within_allowed(&requested, &allowed_text).expect("resolves");
+    let moved = sandbox.path().with_extension("slice-b-ancestor-moved");
+    let substituted = std::cell::Cell::new(false);
+    let attempt_sandbox = sandbox.path().to_path_buf();
+    let attempt_moved = moved.clone();
+    let attempt_outside = outside_target.clone();
+    let result = create_and_validate_remap_root_pinned_with_hooks(
+        &resolved,
+        &allowed_text,
+        || {
+            if std::fs::rename(&attempt_sandbox, &attempt_moved).is_ok() {
+                match make_dir_link(&attempt_outside, &attempt_sandbox) {
+                    Ok(()) => substituted.set(true),
+                    Err(_) => {
+                        let _ = std::fs::rename(&attempt_moved, &attempt_sandbox);
+                    }
+                }
+            }
+        },
+        || {},
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside_target)
+            .map(|entries| entries.count())
+            .unwrap_or(1),
+        0,
+        "no outside directory, worktree or sentinel may be created"
+    );
+    assert!(
+        !outside_target.join("workspaces").exists(),
+        "creation must never follow the substituted ancestor"
+    );
+    if substituted.get() {
+        assert!(
+            result.is_err(),
+            "a substituted ancestor must be refused by the pre-hook identity"
+        );
+        remove_dir_link(sandbox.path());
+        std::fs::rename(&moved, sandbox.path()).expect("restore sandbox root");
+    } else {
+        result.expect("the pin denied the substitution and creation stayed authorized");
+        assert!(requested.is_dir());
+    }
+}
+
+/// Deterministic substitution after the remap helper completed and before the
+/// actual acquisition. Windows pins deny the swap; on Unix the identity check
+/// refuses before the adapter is called and nothing outside is created.
+#[test]
+fn remap_substitution_before_acquisition_is_refused() {
+    let (sandbox, _a) = completed_handoff();
+    let outside = tempfile::tempdir().expect("outside");
+    let result_dir = tempfile::tempdir().expect("result dir");
+    let result_path = result_dir.path().join("worker_b_result.json");
+    let (code, b) = run_worker_b_to(
+        &sandbox,
+        &[
+            (ENV_SWAP_ACQUIRE, "1".to_string()),
+            (
+                ENV_SWAP_ACQUIRE_TARGET,
+                outside.path().to_string_lossy().into_owned(),
+            ),
+        ],
+        &result_path,
+    );
+    assert_eq!(
+        std::fs::read_dir(outside.path())
+            .map(|entries| entries.count())
+            .unwrap_or(1),
+        0,
+        "no outside directory, worktree or sentinel may be created: {b}"
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            b["acquireSubstituted"], false,
+            "pinned handles deny the substitution: {b}"
+        );
+        assert_eq!(code, 0, "{b}");
+        assert_eq!(marker_lines(&remap_marker(&sandbox)), 1);
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(b["acquireSubstituted"], true, "{b}");
+        assert_eq!(code, 3, "{b}");
+        assert_eq!(b["effectOutcomeUncertain"], false, "{b}");
+        assert_eq!(b["adapterExecutions"], 0, "{b}");
+        assert_eq!(b["workspaceCreated"], false, "{b}");
+        let moved = PathBuf::from(b["acquireMovedPath"].as_str().expect("moved path"));
+        let link = PathBuf::from(b["acquireLinkPath"].as_str().expect("link path"));
+        std::fs::remove_file(&link).expect("remove link");
+        std::fs::rename(&moved, &link).expect("restore sandbox");
+        assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+    }
+}
+
 /// End-to-end variant of the boundary race inside Worker B. On Windows the
 /// pinned handles deny the substitution and the step runs in the authorized
 /// workspace; on Unix the fd-relative creation cannot be redirected and the
@@ -3961,10 +4837,290 @@ fn terminal_after_state_corrupt_fails_closed() {
     assert_eq!(replay["adapterExecutions"], 0);
 }
 
-/// A failure where the child provably never started is preserved as such
-/// across a restart, never relabelled as an uncertain post-start effect.
+/// A validly re-sealed handoff with no STEP2 must be refused before any
+/// claim, workspace or child effect.
 #[test]
-fn adversarial_15b_no_effect_failure_is_preserved_across_restart() {
+fn terminal_missing_step2_handoff_refuses_before_effect() {
+    let (sandbox, _a) = completed_handoff();
+    let mut handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut state = handoff.portable_state.clone();
+    state.steps.retain(|step| step.step_id != STEP2);
+    if let Some(plan) = state.plan.as_mut() {
+        plan.step_ids.retain(|step| step != STEP2);
+    }
+    reseal_handoff_with_state(&mut handoff, &state);
+    let path = sandbox.checkpoint_dir().join("missing_step2.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&handoff).unwrap()).unwrap();
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(ENV_CHECKPOINT, path.to_string_lossy().into_owned())],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "corrupted-checkpoint", "{b}");
+    assert_eq!(b["workspaceCreated"], false);
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+}
+
+/// A validly re-sealed handoff with a duplicate STEP2 must be refused before
+/// any claim, workspace or child effect.
+#[test]
+fn terminal_duplicate_step2_handoff_refuses_before_effect() {
+    let (sandbox, _a) = completed_handoff();
+    let mut handoff = parse_handoff(&sandbox.checkpoint_path());
+    let mut state = handoff.portable_state.clone();
+    let duplicate = state
+        .steps
+        .iter()
+        .find(|step| step.step_id == STEP2)
+        .cloned()
+        .expect("pending STEP2 exists");
+    state.steps.push(duplicate);
+    reseal_handoff_with_unverified_state(&mut handoff, state);
+    let path = sandbox.checkpoint_dir().join("duplicate_step2.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&handoff).unwrap()).unwrap();
+    let (code, b) = run_worker_b(
+        &sandbox,
+        &[(ENV_CHECKPOINT, path.to_string_lossy().into_owned())],
+    );
+    assert_eq!(code, 3, "{b}");
+    assert_eq!(b["outcome"], "corrupted-checkpoint", "{b}");
+    assert_eq!(b["workspaceCreated"], false);
+    assert_eq!(b["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), 0);
+}
+
+/// `build_after_state` records the ACTUAL supplied execution start, never the
+/// completion time, and rejects unparseable timestamps.
+#[test]
+fn after_state_records_actual_start_timestamp() {
+    let (sandbox, _a) = completed_handoff();
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let supplied_start = "2020-01-01T00:00:00Z";
+    let after = build_after_state(
+        &handoff.portable_state,
+        &"a".repeat(64),
+        &[],
+        supplied_start,
+        &handoff.portable_state.authority,
+    )
+    .expect("after-state builds");
+    let step2: Vec<&WorkStep> = after.steps.iter().filter(|s| s.step_id == STEP2).collect();
+    assert_eq!(step2.len(), 1);
+    assert_eq!(step2[0].started_at.as_deref(), Some(supplied_start));
+    assert_ne!(
+        step2[0].started_at, step2[0].completed_at,
+        "start must not be substituted with completion time"
+    );
+    assert!(step2[0].completed_at.is_some());
+    let b_execution = after
+        .execution_history
+        .iter()
+        .find(|e| e.harness.as_deref() == Some(PROTOCOL_HARNESS_ID))
+        .expect("B execution provenance");
+    assert_eq!(b_execution.started_at.as_deref(), Some(supplied_start));
+    assert!(
+        build_after_state(
+            &handoff.portable_state,
+            &"a".repeat(64),
+            &[],
+            "not-a-timestamp",
+            &handoff.portable_state.authority,
+        )
+        .is_err()
+    );
+}
+
+fn assert_uncertain_terminal_replay(sandbox: &Sandbox) {
+    let (code, replay) = run_worker_b_to(sandbox, &[], &sandbox.result_b_second());
+    assert_eq!(code, 3, "{replay}");
+    assert_eq!(replay["outcome"], "terminal-evidence-uncertain", "{replay}");
+    assert_eq!(replay["effectOutcomeUncertain"], true);
+    assert_eq!(replay["adapterExecutions"], 0);
+    assert_eq!(replay["childExecutions"], 0);
+}
+
+/// Rewrite the persisted evidence bundle and re-bind the durable terminal claim
+/// to the rewritten bundle digest, so a replay reaches the semantic checks
+/// instead of stopping at the claim/bundle binding.
+fn rewrite_terminal_bundle(
+    sandbox: &Sandbox,
+    mutate: impl FnOnce(&mut SliceBEvidenceBundle),
+) -> SliceBEvidenceBundle {
+    let bundle_path = sandbox.checkpoint_dir().join(EVIDENCE_BUNDLE_FILE);
+    let mut bundle: SliceBEvidenceBundle =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).expect("bundle readable"))
+            .expect("bundle parses");
+    mutate(&mut bundle);
+    bundle.bundle_digest = bundle.compute_digest().expect("bundle digest");
+    atomic_write_json(&bundle_path, &bundle).expect("bundle persisted");
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let key = claim_key_for(&handoff);
+    let mut registry = continuation::load_registry(&sandbox.source()).expect("registry readable");
+    registry
+        .entries
+        .get_mut(&key)
+        .expect("claim entry exists")
+        .proposal_id = Some(format!("outcome:completed:{}", bundle.bundle_digest));
+    continuation::save_registry(&sandbox.source(), &registry).expect("registry saved");
+    bundle
+}
+
+/// Rewrite one persisted evidence artifact, updating its bundle digest, the
+/// exact after-state reference and the durable terminal claim so the verifier
+/// reaches the semantic checks under test.
+fn rewrite_evidence_artifact(sandbox: &Sandbox, relative: &str, bytes: &[u8]) {
+    std::fs::write(sandbox.checkpoint_dir().join(relative), bytes).expect("artifact rewritten");
+    let digest = sha256_hex(bytes);
+    let after_path = sandbox.checkpoint_dir().join(AFTER_STATE_FILE);
+    let mut after: PortableWorkState =
+        portable_state::from_json(&std::fs::read_to_string(&after_path).expect("after readable"))
+            .expect("after-state imports");
+    for reference in &mut after.artifact_refs {
+        if reference.uri == relative {
+            reference.digest = Some(digest.clone());
+        }
+    }
+    portable_state::export_portable_state(&after, &after_path).expect("after-state rewritten");
+    let after_digest = portable_state::state_digest(&after).expect("after digest");
+    rewrite_terminal_bundle(sandbox, |bundle| {
+        let artifact = bundle
+            .artifacts
+            .iter_mut()
+            .find(|artifact| artifact.path == relative)
+            .expect("artifact exists");
+        artifact.digest = digest;
+        bundle.after_state_digest = after_digest;
+    });
+}
+
+/// Strict workspace-manifest parsing on replay: an unsupported schema, an
+/// invalid content digest, or a base revision that disagrees with the ref is
+/// refused even when every byte digest and the terminal claim are re-bound.
+#[test]
+fn terminal_workspace_manifest_tampering_fails_closed() {
+    let (sandbox, _a, _b) = completed_continuation();
+    let manifest_path = sandbox
+        .checkpoint_dir()
+        .join(WORKSPACE_MANIFEST_EVIDENCE_FILE);
+    let original_manifest: WorkspaceManifestV1 =
+        serde_json::from_slice(&std::fs::read(&manifest_path).expect("manifest readable"))
+            .expect("manifest parses");
+
+    // Unsupported schema.
+    let mut unsupported = original_manifest.clone();
+    unsupported.schema_version = "9.9.9".to_string();
+    rewrite_evidence_artifact(
+        &sandbox,
+        WORKSPACE_MANIFEST_EVIDENCE_FILE,
+        &serde_json::to_vec(&unsupported).unwrap(),
+    );
+    assert_uncertain_terminal_replay(&sandbox);
+
+    // Invalid contentDigest.
+    let mut bad_digest = original_manifest.clone();
+    bad_digest.content_digest = Some("0".repeat(64));
+    rewrite_evidence_artifact(
+        &sandbox,
+        WORKSPACE_MANIFEST_EVIDENCE_FILE,
+        &serde_json::to_vec(&bad_digest).unwrap(),
+    );
+    assert_uncertain_terminal_replay(&sandbox);
+
+    // baseRevision disagrees with the ref: re-seal the manifest and re-attest
+    // the ref so the ONLY failing check is the base-revision binding.
+    let ref_path = sandbox.checkpoint_dir().join(WORKSPACE_REF_EVIDENCE_FILE);
+    let original_ref: WorkspaceRefV1 =
+        serde_json::from_slice(&std::fs::read(&ref_path).expect("ref readable"))
+            .expect("ref parses");
+    let mut moved = original_manifest.clone();
+    moved.base_revision = "1".repeat(40);
+    let moved = moved.sealed();
+    let mut reattested_ref = original_ref.clone();
+    reattested_ref.content_digest = moved.compute_digest();
+    rewrite_evidence_artifact(
+        &sandbox,
+        WORKSPACE_MANIFEST_EVIDENCE_FILE,
+        &serde_json::to_vec(&moved).unwrap(),
+    );
+    rewrite_evidence_artifact(
+        &sandbox,
+        WORKSPACE_REF_EVIDENCE_FILE,
+        &serde_json::to_vec(&reattested_ref).unwrap(),
+    );
+    assert_uncertain_terminal_replay(&sandbox);
+
+    // Restore the exact original provenance for the ref-tampering case.
+    rewrite_evidence_artifact(
+        &sandbox,
+        WORKSPACE_MANIFEST_EVIDENCE_FILE,
+        &serde_json::to_vec(&original_manifest).unwrap(),
+    );
+    rewrite_evidence_artifact(
+        &sandbox,
+        WORKSPACE_REF_EVIDENCE_FILE,
+        &serde_json::to_vec(&original_ref).unwrap(),
+    );
+}
+
+/// A ref whose headRevision is not the actually acquired/pinned revision is
+/// refused on replay.
+#[test]
+fn terminal_workspace_ref_head_mismatch_fails_closed() {
+    let (sandbox, _a, _b) = completed_continuation();
+    let ref_path = sandbox.checkpoint_dir().join(WORKSPACE_REF_EVIDENCE_FILE);
+    let mut persisted_ref: WorkspaceRefV1 =
+        serde_json::from_slice(&std::fs::read(&ref_path).expect("ref readable"))
+            .expect("ref parses");
+    persisted_ref.head_revision = Some("2".repeat(40));
+    rewrite_evidence_artifact(
+        &sandbox,
+        WORKSPACE_REF_EVIDENCE_FILE,
+        &serde_json::to_vec(&persisted_ref).unwrap(),
+    );
+    assert_uncertain_terminal_replay(&sandbox);
+}
+
+/// Wrong/missing bundle kind or path, and a missing after-state reference, are
+/// refused even after the bundle and terminal claim are re-sealed.
+#[test]
+fn terminal_bundle_inventory_tampering_fails_closed() {
+    let (sandbox, _a, _b) = completed_continuation();
+
+    // Missing after-state reference: the after-state is rewritten and the
+    // bundle's after-state digest re-bound, so only the reference check fails.
+    let after_path = sandbox.checkpoint_dir().join(AFTER_STATE_FILE);
+    let mut after: PortableWorkState =
+        portable_state::from_json(&std::fs::read_to_string(&after_path).expect("after readable"))
+            .expect("after-state imports");
+    after
+        .artifact_refs
+        .retain(|reference| reference.uri != WORKSPACE_REF_EVIDENCE_FILE);
+    portable_state::export_portable_state(&after, &after_path).expect("after-state rewritten");
+    let new_after_digest = portable_state::state_digest(&after).expect("after digest");
+    rewrite_terminal_bundle(&sandbox, |bundle| {
+        bundle.after_state_digest = new_after_digest;
+    });
+    assert_uncertain_terminal_replay(&sandbox);
+
+    // Wrong artifact kind.
+    rewrite_terminal_bundle(&sandbox, |bundle| {
+        bundle.artifacts[0].kind = "not-a-required-kind".to_string();
+    });
+    assert_uncertain_terminal_replay(&sandbox);
+
+    // Wrong artifact path.
+    rewrite_terminal_bundle(&sandbox, |bundle| {
+        bundle.artifacts[0].path = "evidence/not-the-canonical-path.json".to_string();
+    });
+    assert_uncertain_terminal_replay(&sandbox);
+}
+
+/// A typed pre-spawn refusal still leaves a created workspace behind, so the
+/// durable classification is uncertain (never laundered into known-no-effect)
+/// and survives a restart without repeating the adapter.
+#[test]
+fn adversarial_15b_pre_spawn_failure_is_preserved_as_uncertain_across_restart() {
     let (sandbox, _a) = completed_handoff();
     let wrong_exe = std::env::current_exe()
         .expect("test exe")
@@ -3978,21 +5134,18 @@ fn adversarial_15b_no_effect_failure_is_preserved_across_restart() {
         first["childExecutions"], 0,
         "the allowlist refusal precedes any spawn"
     );
-    assert_eq!(first["effectClass"], "refusal-before-execution");
-    assert_eq!(first["effectOutcomeUncertain"], false);
+    assert_eq!(first["effectClass"], "effect-outcome-uncertain");
+    assert_eq!(first["effectOutcomeUncertain"], true);
     assert_eq!(
-        first["priorFailure"]["effectClass"],
-        "refusal-before-execution"
+        first["priorFailure"]["effectClass"], "post-start-uncertain",
+        "a created workspace is an effect that remains"
     );
 
     let (code, second) = run_worker_b(&sandbox, &[]);
     assert_eq!(code, 3, "{second}");
     assert_eq!(second["outcome"], "failed-previously", "{second}");
-    assert_eq!(
-        second["effectClass"], "refusal-before-execution",
-        "known-no-effect must survive the restart"
-    );
-    assert_eq!(second["effectOutcomeUncertain"], false);
+    assert_eq!(second["effectClass"], "effect-outcome-uncertain");
+    assert_eq!(second["effectOutcomeUncertain"], true);
     assert_eq!(second["adapterExecutions"], 0);
     assert_eq!(second["priorFailure"]["childStarts"], 0);
 }
@@ -4011,6 +5164,134 @@ fn adversarial_15c_corrupt_failure_evidence_is_uncertain() {
     assert_eq!(second["outcome"], "outcome-uncertain", "{second}");
     assert_eq!(second["effectOutcomeUncertain"], true);
     assert_eq!(second["adapterExecutions"], 0);
+}
+
+/// A post-claim/pre-child failure (workspace acquisition) is finalized as
+/// uncertain, never refusal-before-execution, and replay reads the durable
+/// failure evidence without repeating any effect.
+#[test]
+fn post_claim_acquisition_failure_is_finalized_uncertain() {
+    let (sandbox, _a) = completed_handoff();
+    std::fs::create_dir_all(sandbox.workspaces_b()).expect("workspaces dir");
+    std::fs::write(sandbox.workspaces_b().join(WORK_ID), b"obstruct").expect("obstruct workspace");
+    let (code, first) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{first}");
+    assert_eq!(first["outcome"], "workspace-acquisition-failed", "{first}");
+    assert_eq!(first["effectClass"], "effect-outcome-uncertain", "{first}");
+    assert_eq!(first["effectOutcomeUncertain"], true, "{first}");
+    assert_eq!(first["childExecutions"], 0, "{first}");
+    assert!(first["priorFailure"].is_object(), "{first}");
+    assert_eq!(first["priorFailure"]["effectClass"], "post-start-uncertain");
+    assert!(
+        !remap_workspace_root(&sandbox).exists(),
+        "no worktree may exist after the failed acquisition"
+    );
+
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let entry = claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+        .expect("registry readable")
+        .expect("claim is durable");
+    assert!(
+        entry
+            .proposal_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("outcome:failed:post-start-uncertain:")),
+        "durable failure must preserve uncertainty: {:?}",
+        entry.proposal_id
+    );
+
+    let (code, second) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{second}");
+    assert_eq!(second["outcome"], "failed-previously", "{second}");
+    assert_eq!(second["effectOutcomeUncertain"], true, "{second}");
+    assert_eq!(second["adapterExecutions"], 0);
+    assert!(!remap_workspace_root(&sandbox).exists());
+}
+
+/// A failure whose evidence cannot be persisted must not be laundered into a
+/// terminal known-no-effect record: the claim stays in-progress/uncertain and
+/// a retry is impossible.
+#[test]
+fn failure_evidence_persistence_failure_stays_in_progress() {
+    let (sandbox, _a) = completed_handoff();
+    std::fs::create_dir_all(sandbox.checkpoint_dir().join(FAILURE_EVIDENCE_FILE))
+        .expect("obstruct failure evidence");
+    let (code, first) = run_worker_b(&sandbox, &[(ENV_WORKER_MODE, "exit-nonzero".to_string())]);
+    assert_eq!(code, 3, "{first}");
+    assert_eq!(first["outcome"], "failure-record-uncertain", "{first}");
+    assert_eq!(first["effectOutcomeUncertain"], true, "{first}");
+    assert!(first["failureRecordError"].is_string(), "{first}");
+    let (code, second) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{second}");
+    assert_eq!(second["outcome"], "in-progress", "{second}");
+    assert_eq!(second["effectOutcomeUncertain"], true, "{second}");
+    assert_eq!(second["adapterExecutions"], 0);
+}
+
+/// The executing-mark step is itself post-claim: its failure is finalized with
+/// durable failure evidence (no workspace or child effect) and replay performs
+/// no repeated effect.
+#[test]
+fn post_claim_mark_failure_is_finalized() {
+    let (sandbox, _a) = completed_handoff();
+    let (code, first) = run_worker_b(&sandbox, &[(continuation::FAIL_MARK_ENV, "1".to_string())]);
+    assert_eq!(code, 3, "{first}");
+    assert_eq!(first["outcome"], "claimed-step-failed", "{first}");
+    assert_eq!(first["effectClass"], "refusal-before-execution", "{first}");
+    assert_eq!(first["effectOutcomeUncertain"], false, "{first}");
+    assert_eq!(first["adapterExecutions"], 0, "{first}");
+    assert!(
+        !remap_workspace_root(&sandbox).exists(),
+        "a mark failure must not create a workspace"
+    );
+    let handoff = parse_handoff(&sandbox.checkpoint_path());
+    let entry = claim_entry(&sandbox.source(), &claim_key_for(&handoff))
+        .expect("registry readable")
+        .expect("claim is durable");
+    assert!(
+        entry
+            .proposal_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("outcome:failed:refusal-before-execution:0:")),
+        "durable failure evidence must be recorded: {:?}",
+        entry.proposal_id
+    );
+    let (code, second) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{second}");
+    assert_eq!(second["outcome"], "failed-previously", "{second}");
+    assert_eq!(
+        second["effectClass"], "refusal-before-execution",
+        "{second}"
+    );
+    assert_eq!(second["effectOutcomeUncertain"], false, "{second}");
+    assert_eq!(second["adapterExecutions"], 0);
+}
+
+/// A post-child verification failure is finalized as uncertain and replay
+/// performs zero repeated effects.
+#[test]
+fn post_child_authority_violation_is_finalized_and_not_retried() {
+    let (sandbox, _a) = completed_handoff();
+    let (code, first) = run_worker_b(&sandbox, &[(ENV_WORKER_MODE, "write-extra".to_string())]);
+    assert_eq!(code, 3, "{first}");
+    assert_eq!(
+        first["outcome"], "authority-post-effect-violation",
+        "{first}"
+    );
+    assert_eq!(first["effectClass"], "effect-outcome-uncertain", "{first}");
+    assert_eq!(first["effectOutcomeUncertain"], true, "{first}");
+    assert_eq!(first["adapterExecutions"], 1);
+    assert_eq!(first["childExecutions"], 1);
+    assert!(first["priorFailure"].is_object(), "{first}");
+    let marker_after = marker_lines(&remap_marker(&sandbox));
+    assert_eq!(marker_after, 1);
+
+    let (code, second) = run_worker_b(&sandbox, &[]);
+    assert_eq!(code, 3, "{second}");
+    assert_eq!(second["outcome"], "failed-previously", "{second}");
+    assert_eq!(second["effectOutcomeUncertain"], true, "{second}");
+    assert_eq!(second["adapterExecutions"], 0);
+    assert_eq!(marker_lines(&remap_marker(&sandbox)), marker_after);
 }
 
 #[test]
