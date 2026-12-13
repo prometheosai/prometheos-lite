@@ -40,6 +40,10 @@ These relationships are snapshots, not proof that a branch remains unchanged at 
 
 ASI-Evolve is an algorithmic reference only. Reuse Lite's existing governed candidate fan-out and Foundry's existing evaluation ownership. Do not add an ASI-Evolve dependency or import its orchestration, persistence, FAISS, or shell-execution implementation.
 
+### Research provenance
+
+- [ASI-Evolve](https://github.com/GAIR-NLP/ASI-Evolve), inspected revision `210707a3d4a3bb1cee458919462c07640d7dfff1` (Apache-2.0). Mechanism reference only: UCB1 sampling, island rotation, archive-based exploitation and exploration, and optional feature-map diversity. No source copied, no dependency added and no upstream benchmark reproduced; probabilistic selection stays a research arm and never becomes authority.
+
 ### Candidate-selection policies
 
 Retain the existing policies in Lite #172 and Foundry #83. Add two optional offline comparison arms:
