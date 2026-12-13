@@ -18,12 +18,160 @@
 //! rather than sharing in-memory structs.
 
 use std::io::{Read, Write};
+use std::path::Path;
 
 /// Maximum stdin bytes the worker will buffer. Mirrors the handler's request
 /// budget so an oversized request fails loudly instead of OOMing the worker.
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
+/// Test-only execution marker channel.
+///
+/// The worker records ONE invocation record (`<nonce> <pid>`) in a FIXED file
+/// name in its own current directory, and only when a `.lite-test-marker`
+/// control file (carrying the invocation nonce) is present there. No path
+/// comes from the protocol request or the environment, so this binary has no
+/// request-controlled arbitrary-path write surface; in a normal deployment the
+/// control file does not exist and the marker is inert.
+///
+/// The record is created with create-new semantics: a pre-existing file,
+/// symlink or reparse point is refused instead of appended through, so
+/// evidence can never be inherited from a prior invocation. The control file
+/// is opened without following links and is validated (regular file, bounded,
+/// well-formed nonce) before use.
+///
+/// Any marker failure is INSTRUMENTATION UNCERTAINTY, never "zero starts": the
+/// worker terminates with a distinct non-zero status BEFORE reading or
+/// processing the request. It runs at process entry, before stdin is parsed,
+/// so a child that starts but sends a malformed response is still measured as
+/// started.
+const TEST_MARKER_CONTROL: &str = ".lite-test-marker";
+const TEST_MARKER_EFFECTS: &str = ".lite-test-effects.log";
+const MAX_MARKER_CONTROL_BYTES: u64 = 256;
+const MAX_MARKER_NONCE_CHARS: usize = 128;
+
+/// Open an existing control marker without following a link/reparse point.
+fn open_control_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the link itself, never its target.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no no-follow open primitive on this platform",
+        ));
+    }
+    #[allow(unreachable_code)]
+    options.open(path)
+}
+
+/// Exclusively create the effects marker: create-new means a pre-existing
+/// file, symlink or reparse point can never be appended through.
+fn create_marker_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_EXCL already refuses an existing link; O_NOFOLLOW is defense in depth.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no exclusive marker-creation primitive on this platform",
+        ));
+    }
+    #[allow(unreachable_code)]
+    options.open(path)
+}
+
+fn validate_marker_nonce(nonce: &str) -> Result<(), String> {
+    if nonce.is_empty() || nonce.len() > MAX_MARKER_NONCE_CHARS {
+        return Err(format!(
+            "control nonce length {} is outside 1..={MAX_MARKER_NONCE_CHARS}",
+            nonce.len()
+        ));
+    }
+    if !nonce
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("control nonce contains characters outside [A-Za-z0-9_-]".to_string());
+    }
+    Ok(())
+}
+
+/// Record this invocation. `Ok(false)` means the channel is inert (no control
+/// file); any other failure is returned as an error and must terminate the
+/// worker before it processes the request.
+fn record_test_marker() -> Result<bool, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cwd unreadable: {e}"))?;
+    let canonical_cwd =
+        std::fs::canonicalize(&cwd).map_err(|e| format!("cwd cannot be canonicalized: {e}"))?;
+    let control_path = canonical_cwd.join(TEST_MARKER_CONTROL);
+    let mut control = match open_control_no_follow(&control_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("control marker cannot be opened safely: {error}")),
+    };
+    let metadata = control
+        .metadata()
+        .map_err(|e| format!("control marker cannot be inspected: {e}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("control marker is not a regular file".to_string());
+    }
+    let mut nonce = String::new();
+    std::io::Read::by_ref(&mut control)
+        .take(MAX_MARKER_CONTROL_BYTES + 1)
+        .read_to_string(&mut nonce)
+        .map_err(|e| format!("control marker unreadable: {e}"))?;
+    if nonce.len() as u64 > MAX_MARKER_CONTROL_BYTES {
+        return Err("control marker exceeds the bounded nonce size".to_string());
+    }
+    let nonce = nonce.trim();
+    validate_marker_nonce(nonce)?;
+    let target = canonical_cwd.join(TEST_MARKER_EFFECTS);
+    let mut marker = create_marker_exclusive(&target)
+        .map_err(|e| format!("effects marker cannot be created exclusively: {e}"))?;
+    writeln!(marker, "{nonce} {}", std::process::id())
+        .map_err(|e| format!("effects marker write failed: {e}"))?;
+    marker
+        .flush()
+        .map_err(|e| format!("effects marker flush failed: {e}"))?;
+    marker
+        .sync_all()
+        .map_err(|e| format!("effects marker sync failed: {e}"))?;
+    Ok(true)
+}
+
 fn main() {
+    // Measure the real process boundary before any input is trusted. A marker
+    // failure is explicit: terminate before the request is read or processed.
+    if let Err(error) = record_test_marker() {
+        eprintln!("protocol-test-worker: marker instrumentation failed: {error}");
+        std::process::exit(4);
+    }
     // P1 regression hooks (slice-G repair): argv-selected modes that NEVER
     // read stdin, so the handler's supervised writer faces a truly
     // non-cooperative pipe (unlike input-mode `sleep`, which drains stdin
@@ -126,6 +274,14 @@ fn main() {
             eprintln!("protocol-test-worker: forced non-zero exit");
             std::process::exit(3);
         }
+        "write-extra" => {
+            // Deliberate out-of-authority workspace writes for the post-effect
+            // audit regression: the child succeeds, so only the audit can
+            // classify the effect as uncertain.
+            for name in ["src/continuation-extra-1.rs", "src/continuation-extra-2.rs"] {
+                let _ = std::fs::write(name, "extra\n");
+            }
+        }
         "extra-line" => {
             // A valid response followed by a second JSON document: the
             // handler must refuse (duplicate response identity).
@@ -159,6 +315,20 @@ fn main() {
         "wrong-id" => {
             let mut r = base_response(&request);
             r["requestId"] = serde_json::json!("forged-request-id");
+            r["status"] = serde_json::json!("ok");
+            r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
+            r
+        }
+        "wrong-correlation" => {
+            let mut r = base_response(&request);
+            r["correlationId"] = serde_json::json!("forged-correlation-id");
+            r["status"] = serde_json::json!("ok");
+            r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
+            r
+        }
+        "wrong-step" => {
+            let mut r = base_response(&request);
+            r["stepId"] = serde_json::json!("forged-step-id");
             r["status"] = serde_json::json!("ok");
             r["output"] = serde_json::json!({"echoed": request.get("input").cloned().unwrap_or(serde_json::Value::Null)});
             r
