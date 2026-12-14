@@ -731,7 +731,7 @@ fn run_protocol_bridge_guarded(
     let (out_r, out_w) = make_pipe()?;
     let (err_r, err_w) = make_pipe()?;
     let (mut child, stdin_writer) = spawn_contained(
-        exe, &argv, &cwd, out_w, err_w, /*want_stdin_pipe=*/ true,
+        exe, &argv, &cwd, out_w, err_w, /*want_stdin_pipe=*/ true, /*appcontainer=*/ None,
     )
     .context("protocol worker spawn failed")?;
     let mut stdin_writer = stdin_writer

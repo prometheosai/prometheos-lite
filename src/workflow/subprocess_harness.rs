@@ -561,11 +561,11 @@ impl Containment {
     /// Assign a suspended child to the job, then resume it. Only reached
     /// with a process that has not run any user code yet.
     #[cfg(windows)]
-    fn arm(&mut self, child: &WinProcess) -> Result<()> {
+    fn arm(&mut self, process: winapi::shared::ntdef::HANDLE) -> Result<()> {
         use winapi::um::jobapi2::AssignProcessToJobObject;
         let job = Self::create_job()
             .with_context(|| "containment job initialization failed".to_string())?;
-        let assigned = unsafe { AssignProcessToJobObject(job, child.process) };
+        let assigned = unsafe { AssignProcessToJobObject(job, process) };
         if assigned == 0 {
             unsafe {
                 winapi::um::handleapi::CloseHandle(job);
@@ -601,6 +601,10 @@ impl Containment {
         {
             if let Some(job) = self.job.take() {
                 let _ = unsafe { winapi::um::jobapi2::TerminateJobObject(job, 1) };
+                // Owned handle: close it once the tree is terminated.
+                unsafe {
+                    winapi::um::handleapi::CloseHandle(job);
+                }
             }
         }
         std::thread::sleep(SETTLE);
@@ -653,6 +657,13 @@ impl Drop for Containment {
 // Child process handle (platform spawn + wait)
 // ---------------------------------------------------------------------------
 
+/// Windows AppContainer lease retained for the whole child lifetime. On other
+/// platforms it is a placeholder so both spawn call sites stay uniform.
+#[cfg(windows)]
+pub(crate) type AppContainerLease = crate::workflow::appcontainer::AppContainerLaunchContext;
+#[cfg(not(windows))]
+pub(crate) struct AppContainerLease;
+
 /// A running governed child + its tree containment (shared primitive reused
 /// by the protocol-bridged harness).
 pub(crate) enum SpawnedChild {
@@ -665,6 +676,11 @@ pub(crate) enum SpawnedChild {
     Windows {
         process: WinProcess,
         containment: Containment,
+        /// The AppContainer context (profile, capabilities, ACL grants) is
+        /// retained until the child has been terminated and reaped, then
+        /// cleaned up. Dropping it early would release the profile while the
+        /// child still runs under it.
+        appcontainer: Option<AppContainerLease>,
     },
 }
 
@@ -743,7 +759,6 @@ impl BridgeStdinWriter {
 }
 
 #[cfg(windows)]
-#[derive(Clone)]
 pub(crate) struct WinProcess {
     process: winapi::shared::ntdef::HANDLE,
 }
@@ -773,7 +788,9 @@ impl SpawnedChild {
         }
     }
 
-    /// Terminate the tree (containment) and reap the direct child.
+    /// Terminate the tree (containment), reap the direct child, then release
+    /// the AppContainer context: profile, capabilities and ACL grants must
+    /// outlive the running child, so cleanup happens only after reaping.
     pub(crate) fn terminate_and_reap(&mut self) {
         match self {
             #[cfg(unix)]
@@ -786,9 +803,11 @@ impl SpawnedChild {
             SpawnedChild::Windows {
                 process,
                 containment,
+                appcontainer,
             } => {
                 containment.terminate();
-                process.clone().finish();
+                process.finish();
+                release_appcontainer(appcontainer);
             }
         }
     }
@@ -802,13 +821,48 @@ impl SpawnedChild {
             SpawnedChild::Windows {
                 containment,
                 process,
+                appcontainer,
             } => {
                 containment.sweep_on_normal();
                 // The process has already exited: release its handle now
                 // rather than leaking it per invocation.
-                process.clone().finish();
+                process.finish();
+                release_appcontainer(appcontainer);
             }
         }
+    }
+
+    /// Test-only observation that the retained context reached its terminal
+    /// state after the child was reaped.
+    #[cfg(all(test, windows))]
+    pub(crate) fn appcontainer_state(
+        &self,
+    ) -> Option<crate::workflow::appcontainer::LifecycleState> {
+        match self {
+            SpawnedChild::Windows { appcontainer, .. } => appcontainer.as_ref().map(|c| c.state()),
+            #[cfg(unix)]
+            SpawnedChild::Unix { .. } => None,
+        }
+    }
+}
+
+/// Cleanup is idempotent (`Complete` is terminal). A failure keeps the context
+/// for a later bounded retry and any unresolved restoration is already backed
+/// by durable recovery records.
+#[cfg(windows)]
+fn release_appcontainer(appcontainer: &mut Option<AppContainerLease>) {
+    if let Some(context) = appcontainer.as_mut()
+        && let Err(error) = context.cleanup()
+    {
+        tracing::error!(error = %error, "AppContainer cleanup unresolved after child reap");
+    }
+}
+
+impl Drop for SpawnedChild {
+    /// Last-resort ownership: a forgotten child is terminated, reaped and its
+    /// AppContainer context released. Each step is idempotent.
+    fn drop(&mut self) {
+        self.terminate_and_reap();
     }
 }
 
@@ -820,6 +874,9 @@ impl WinProcess {
         use winapi::um::minwinbase::STILL_ACTIVE;
         use winapi::um::processthreadsapi::GetExitCodeProcess;
 
+        if self.process.is_null() {
+            return Some(0);
+        }
         let mut code: u32 = 0;
         let ok = unsafe { GetExitCodeProcess(self.process, &mut code) };
         if ok == 0 || code == STILL_ACTIVE {
@@ -829,8 +886,11 @@ impl WinProcess {
     }
 
     /// Wait for the (possibly job-terminated) process to exit, then release
-    /// the handle.
-    fn finish(self) {
+    /// the handle exactly once.
+    fn finish(&mut self) {
+        if self.process.is_null() {
+            return;
+        }
         loop {
             if self.try_wait().is_some() {
                 break;
@@ -839,6 +899,19 @@ impl WinProcess {
         }
         unsafe {
             winapi::um::handleapi::CloseHandle(self.process);
+        }
+        self.process = std::ptr::null_mut();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinProcess {
+    fn drop(&mut self) {
+        if !self.process.is_null() {
+            unsafe {
+                winapi::um::handleapi::CloseHandle(self.process);
+            }
+            self.process = std::ptr::null_mut();
         }
     }
 }
@@ -1103,6 +1176,7 @@ pub(crate) fn spawn_contained(
     stdout_w: std::fs::File,
     stderr_w: std::fs::File,
     want_stdin_pipe: bool,
+    _appcontainer: Option<AppContainerLease>,
 ) -> Result<(SpawnedChild, Option<BridgeStdinWriter>)> {
     use std::os::unix::process::CommandExt as _;
     let (stdin_stdio, stdin_writer) = if want_stdin_pipe {
@@ -1154,6 +1228,7 @@ pub(crate) fn spawn_contained(
     stdout_w: winapi::shared::ntdef::HANDLE,
     stderr_w: winapi::shared::ntdef::HANDLE,
     want_stdin_pipe: bool,
+    mut appcontainer: Option<AppContainerLease>,
 ) -> Result<(SpawnedChild, Option<BridgeStdinWriter>)> {
     use winapi::shared::ntdef::HANDLE;
     use winapi::um::fileapi::CreateFileW;
@@ -1170,6 +1245,20 @@ pub(crate) fn spawn_contained(
     /// The `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` value (Win32
     /// PROC_THREAD_ATTRIBUTE_NUMBER 0x00020000 | 2); not named in winapi 0.3.
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    /// The `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` value (0x00020000 | 9).
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+
+    // AppContainer capabilities borrow the context that is retained in
+    // SpawnedChild; the pointer must stay valid until CreateProcessW returns.
+    let mut capabilities = match appcontainer.as_mut() {
+        Some(context) => Some(
+            context
+                .capabilities()
+                .context("AppContainer capabilities unavailable")?,
+        ),
+        None => None,
+    };
+    let attribute_count: u32 = if capabilities.is_some() { 2 } else { 1 };
 
     // Child stdin: either a null device (subprocess harness — keeps the
     // child from blocking on inherited input) or a protocol pipe read end
@@ -1227,13 +1316,18 @@ pub(crate) fn spawn_contained(
     // handles. The protocol parent write end is deliberately NOT listed.
     let mut size: usize = 0;
     let _ = unsafe {
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size as *mut _)
+        InitializeProcThreadAttributeList(
+            std::ptr::null_mut(),
+            attribute_count,
+            0,
+            &mut size as *mut _,
+        )
     };
     let mut attr_bytes = vec![0u8; size];
     let attr_ok = unsafe {
         InitializeProcThreadAttributeList(
             attr_bytes.as_mut_ptr() as *mut _,
-            1,
+            attribute_count,
             0,
             &mut size as *mut _,
         )
@@ -1279,6 +1373,34 @@ pub(crate) fn spawn_contained(
             std::io::Error::last_os_error()
         );
     }
+    if let Some(capabilities) = capabilities.as_mut() {
+        let caps_ok = unsafe {
+            UpdateProcThreadAttribute(
+                attr_bytes.as_mut_ptr() as *mut _,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                capabilities.as_mut_ptr() as *mut _,
+                std::mem::size_of::<winapi::um::winnt::SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if caps_ok == 0 {
+            unsafe {
+                DeleteProcThreadAttributeList(attr_bytes.as_mut_ptr() as *mut _);
+                CloseHandle(stdout_w);
+                CloseHandle(stderr_w);
+                CloseHandle(stdin_child);
+                if let Some(w) = stdin_parent_write {
+                    CloseHandle(w);
+                }
+            }
+            anyhow::bail!(
+                "subprocess containment unavailable: UpdateProcThreadAttribute(security capabilities) failed ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 
     let mut startup_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1313,6 +1435,9 @@ pub(crate) fn spawn_contained(
     unsafe {
         DeleteProcThreadAttributeList(attr_bytes.as_mut_ptr() as *mut _);
     };
+    // CreateProcessW has consumed the attribute values; the context can now
+    // be moved into SpawnedChild for the rest of the child's lifetime.
+    drop(capabilities);
     if created == 0 {
         let error = std::io::Error::last_os_error();
         if !stdin_child.is_null() {
@@ -1349,12 +1474,7 @@ pub(crate) fn spawn_contained(
     // Assign the job while the child is still suspended (no code ran yet);
     // only then resume. On failure the suspended process never ran, so
     // terminate it immediately and fail closed.
-    let armed = {
-        let child = WinProcess {
-            process: process_handle,
-        };
-        containment.arm(&child).is_ok()
-    };
+    let armed = containment.arm(process_handle).is_ok();
     if !armed {
         unsafe {
             winapi::um::processthreadsapi::TerminateProcess(process_handle, 1);
@@ -1394,6 +1514,7 @@ pub(crate) fn spawn_contained(
                 process: process_handle,
             },
             containment,
+            appcontainer,
         },
         stdin_writer,
     ))
@@ -1558,6 +1679,7 @@ fn run_subprocess_guarded(
     let (err_r, err_w) = make_pipe()?;
     let (mut child, stdin_writer) = spawn_contained(
         exe, &argv, &cwd_path, out_w, err_w, /*want_stdin_pipe=*/ false,
+        /*appcontainer=*/ None,
     )?;
     // The subprocess harness never needs a stdin channel; its child stdin
     // is NUL (spawned without a pipe).
@@ -1669,5 +1791,183 @@ fn hex_digit(byte: u8) -> Option<u8> {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod appcontainer_child_tests {
+    use super::*;
+    use crate::workflow::AuthorityLevel;
+    use crate::workflow::appcontainer::{
+        AppContainerLaunchContext, FsAccess, LifecycleState, authority_digest,
+    };
+    use crate::workflow::appcontainer_recovery::RecoveryStore;
+    use crate::workflow::portable_state::AuthoritySnapshot;
+
+    fn authority() -> AuthoritySnapshot {
+        let mut snapshot = AuthoritySnapshot {
+            authority: AuthorityLevel::Execute,
+            allowed_paths: Vec::new(),
+            forbidden_paths: Vec::new(),
+            allow_dependency_changes: false,
+            max_files_changed: None,
+            max_lines_changed: None,
+            policy_digest: None,
+        };
+        snapshot.policy_digest = Some(authority_digest(&snapshot));
+        snapshot
+    }
+
+    /// Context rooted at `dir`; only that directory is granted, so the child
+    /// reaches the probe through its current-directory handle.
+    fn context(dir: &Path, recovery: &Path) -> AppContainerLaunchContext {
+        let authority = authority();
+        let store = RecoveryStore::open(&recovery.join("records")).expect("store");
+        let mut context =
+            AppContainerLaunchContext::install_with_recovery("p388-spawn", &authority, dir, store)
+                .expect("context");
+        context
+            .grant(&authority, dir, FsAccess::Execute, false)
+            .expect("traverse grant");
+        context
+    }
+
+    fn profile_exists(name: &str) -> bool {
+        use winapi::um::securitybaseapi::FreeSid;
+        use winapi::um::userenv::{CreateAppContainerProfile, DeleteAppContainerProfile};
+        let name_w: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sid = std::ptr::null_mut();
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name_w.as_ptr(),
+                name_w.as_ptr(),
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr == 0 {
+            unsafe {
+                DeleteAppContainerProfile(name_w.as_ptr());
+                FreeSid(sid);
+            }
+            false
+        } else {
+            true
+        }
+    }
+
+    fn system32(name: &str) -> String {
+        format!(
+            "{}\\System32\\{name}",
+            std::env::var("SystemRoot").expect("SystemRoot")
+        )
+    }
+
+    fn wait_exit(child: &mut SpawnedChild) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(code) = child.try_wait() {
+                return code;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not exit within 60s; its Drop terminates the tree"
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn lease_is_retained_while_the_child_runs_and_released_after_reap() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let profile = context.profile_name().to_string();
+        let (out_r, out_w) = make_pipe().expect("pipe");
+        let (err_r, err_w) = make_pipe().expect("pipe");
+        let argv = vec![
+            "/C".to_string(),
+            "ping".to_string(),
+            "-n".to_string(),
+            "30".to_string(),
+            "127.0.0.1".to_string(),
+        ];
+        let (mut child, stdin) = spawn_contained(
+            &system32("cmd.exe"),
+            &argv,
+            workspace.path(),
+            out_w,
+            err_w,
+            false,
+            Some(context),
+        )
+        .expect("spawn under AppContainer");
+        assert!(stdin.is_none());
+        let out = spawn_drain(out_r, 64 * 1024);
+        let err = spawn_drain(err_r, 64 * 1024);
+        assert!(
+            profile_exists(&profile),
+            "the profile must outlive the running child"
+        );
+        assert_eq!(child.appcontainer_state(), Some(LifecycleState::Active));
+        child.terminate_and_reap();
+        assert_eq!(child.appcontainer_state(), Some(LifecycleState::Complete));
+        assert!(
+            !profile_exists(&profile),
+            "the profile is released only after termination and reaping"
+        );
+        let _ = out.finish();
+        let _ = err.finish();
+    }
+
+    /// Run `exe` inside a real AppContainer whose context grants traversal on
+    /// the probe directory, and return its exit code.
+    fn run_child(exe: &str, argv: &[String]) -> i32 {
+        let probe = tempfile::tempdir().expect("probe");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(probe.path(), recovery.path());
+        let (out_r, out_w) = make_pipe().expect("pipe");
+        let (err_r, err_w) = make_pipe().expect("pipe");
+        let (mut child, _) =
+            spawn_contained(exe, argv, probe.path(), out_w, err_w, false, Some(context))
+                .expect("spawn under AppContainer");
+        let out = spawn_drain(out_r, 64 * 1024);
+        let err = spawn_drain(err_r, 64 * 1024);
+        let code = wait_exit(&mut child);
+        child.sweep_on_normal();
+        let _ = out.finish();
+        let _ = err.finish();
+        code
+    }
+
+    #[test]
+    fn appcontainer_child_runs_but_cannot_read_ungranted_files() {
+        let readable = tempfile::tempdir().expect("readable");
+        let target = readable.path().join("target.txt");
+        std::fs::write(&target, b"PR388-PROBE").expect("target");
+        // The parent can read it...
+        assert_eq!(std::fs::read(&target).expect("parent read"), b"PR388-PROBE");
+        // ...but the AppContainer child has no SID ACE for it.
+        let argv = vec![
+            "PR388-PROBE".to_string(),
+            target.to_string_lossy().to_string(),
+        ];
+        assert_ne!(
+            run_child(&system32("find.exe"), &argv),
+            0,
+            "the AppContainer child cannot read a file the parent can"
+        );
+        // Positive control: the same child machinery executes successfully.
+        let argv = vec!["/C".to_string(), "exit".to_string(), "0".to_string()];
+        assert_eq!(
+            run_child(&system32("cmd.exe"), &argv),
+            0,
+            "the AppContainer child runs and exits successfully"
+        );
     }
 }

@@ -874,8 +874,11 @@ fn run_external_subject_guarded(
     // ---- Spawn the subject inside the governed containment. ----
     let (out_r, out_w) = make_pipe()?;
     let (err_r, err_w) = make_pipe()?;
-    let (mut child, stdin_writer) = spawn_contained(&exe, &argv, &cwd, out_w, err_w, true)
-        .context("external subject spawn failed")?;
+    let (mut child, stdin_writer) = spawn_contained(
+        &exe, &argv, &cwd, out_w, err_w, /*want_stdin_pipe=*/ true,
+        /*appcontainer=*/ None,
+    )
+    .context("external subject spawn failed")?;
     let stdin_writer = spawn_stdin_writer(
         stdin_writer
             .ok_or_else(|| anyhow::anyhow!("external subject spawn returned no stdin channel"))?,

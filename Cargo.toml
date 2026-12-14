@@ -61,7 +61,7 @@ libc = "0.2"
 # "winbase" adds GetUserNameW: the OS-authenticated session identity used to
 # verify the human principal behind a gate decision (#131 F1). Same crate,
 # no new dependency — one more API surface of the already-vendored winapi.
-winapi = { version = "0.3", features = ["fileapi", "minwinbase", "jobapi2", "processthreadsapi", "winnt", "handleapi", "tlhelp32", "winbase"] }
+winapi = { version = "0.3", features = ["fileapi", "minwinbase", "jobapi2", "processthreadsapi", "winnt", "handleapi", "tlhelp32", "winbase", "accctrl", "aclapi", "sddl", "securitybaseapi", "userenv"] }
 
 [dev-dependencies]
 tempfile = "3"

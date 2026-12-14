@@ -15,6 +15,8 @@
 //! generation.
 
 pub mod accounting;
+pub mod appcontainer;
+pub mod appcontainer_recovery;
 pub mod artifact_integrity;
 pub mod composite_expansion;
 pub mod context_planner;
