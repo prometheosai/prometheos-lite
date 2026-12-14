@@ -1020,7 +1020,7 @@ impl AppContainerLaunchContext {
             "capabilities are closed once cleanup begins"
         );
         Ok(SecurityCapabilities {
-            capabilities: &mut *self.capabilities,
+            capabilities: &mut self.capabilities,
         })
     }
 

@@ -1435,8 +1435,10 @@ pub(crate) fn spawn_contained(
     unsafe {
         DeleteProcThreadAttributeList(attr_bytes.as_mut_ptr() as *mut _);
     };
-    // CreateProcessW has consumed the attribute values; the context can now
-    // be moved into SpawnedChild for the rest of the child's lifetime.
+    // CreateProcessW has consumed the attribute values; ending this borrow
+    // lets the context move into SpawnedChild. The wrapper has no Drop impl,
+    // so `drop` only ends the borrow.
+    #[allow(clippy::drop_non_drop)]
     drop(capabilities);
     if created == 0 {
         let error = std::io::Error::last_os_error();
