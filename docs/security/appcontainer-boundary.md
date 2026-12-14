@@ -60,6 +60,94 @@ no authority-bearing caller is wired to them yet, so AppContainer activation is
 an explicit opt-in and never implied. Unix ignores the lease placeholder and
 keeps its process-group containment unchanged.
 
+## Effective-authority contract for launcher activation (R8, DESIGN ONLY)
+
+No production caller activates the boundary yet: all three spawn callers pass
+`None`. This section traces what exists, what is missing, and the versioned
+interface required before activation. Nothing here is implemented or claimed as
+active.
+
+### What exists
+- `AuthoritySnapshot` (`workflow::portable_state`): authority level, allowed
+  and forbidden path filters, dependency flag, file/line budgets, optional
+  policy digest. Contract-integrity validation exists; it is not an
+  authorization decision.
+- Portable work state carries an `AuthoritySnapshot`, and its contract says a
+  later run may reduce authority but never silently expand it.
+- `GovernancePermit` (`workflow::governance_permit`) owns a compiled authority
+  graph and exposes `authority_snapshot_digest()`. `NodeRunner` owns the permit
+  privately and validates each request against it before any effect.
+- `HarnessDispatch::call(capability, args, idempotency_key)` is the only effect
+  path an adapter sees. It exposes no authority, and adapters are explicitly
+  "never an authority source".
+- `spawn_contained` can consume an `AppContainerLease` and `SpawnedChild`
+  retains it until the tree is terminated and reaped.
+
+### Missing contracts
+1. No accessor hands an adapter the effective authority (the permit's compiled
+   authority or a validated `AuthoritySnapshot`).
+2. There is no defined mapping from workflow authority (capability grants,
+   path scopes) to filesystem `allowed_paths`/`forbidden_paths` and access
+   masks. Inventing one would fabricate authority.
+3. No provenance type binds an authority value to where it came from
+   (reviewed permit, verified portable-state import), so a self-consistent
+   caller digest cannot be distinguished from real provenance.
+4. The three harness configurations carry no sandbox policy, so there is no
+   policy-controlled activation point and no fail-closed requirement.
+
+### Proposed versioned interface (not implemented)
+```text
+SandboxAuthorityV1 {                 // versioned, serde-stable
+  schema_version: 1,
+  authority: AuthoritySnapshot,      // validated contract
+  workspace_root: PathBuf,           // canonicalized by the boundary
+  provenance: AuthorityProvenanceV1, // source kind + reviewed digest
+}
+AuthorityProvenanceV1 {
+  source: PermitSnapshot | PortableStateImport,
+  source_digest: String,             // digest of the reviewed object
+}
+SandboxPolicyV1 { require: bool, authority: Option<SandboxAuthorityV1> }
+```
+
+### Data flow
+```text
+reviewed workflow / verified portable state
+   -> AuthoritySnapshot (contract validation, narrowing only)
+   -> GovernancePermit (compiled authority, snapshot digest)
+   -> NodeRunner.ensure_governed
+   -> HarnessDispatch (new: sandbox_authority() accessor)
+   -> harness config (new: SandboxPolicyV1)
+   -> spawn_contained(Some(AppContainerLease))
+   -> SpawnedChild retains lease -> terminate/reap -> cleanup/recovery
+```
+
+### Adapter compatibility matrix
+| Adapter | Current | With `require=false` | With `require=true` |
+|---|---|---|---|
+| SubprocessHarness | unsandboxed | unchanged | refuse without authority |
+| ProtocolBridgeHarness | unsandboxed | unchanged | refuse without authority |
+| ExternalSubjectHarness | unsandboxed | unchanged | refuse without authority |
+
+### Failure behavior
+- Authority missing, stale, mismatched, or unprovenanced while `require=true`:
+  refuse **before** spawn.
+- Sandbox setup or grant failure: refuse; never fall back to an unsandboxed run.
+- Termination unproven: retain profile/recovery, report the failure.
+- Narrowing is enforced by comparing the requested snapshot with the permit's
+  reviewed authority; expansion is refused before any ACL mutation.
+
+### Proposed implementation and tests
+1. Add `SandboxAuthorityV1`/`SandboxPolicyV1` with validation and a
+   `HarnessDispatch` accessor sourced only from the runner's permit.
+2. Add an optional policy to the three harness configs (default `require=false`).
+3. When required, build the lease from the authority, grant only executable and
+   working-directory access, and pass it to `spawn_contained`.
+4. Tests: required without authority refuses with no spawn; stale/narrowed
+   authority refuses; digest/provenance mismatch refuses; granted child reads
+   its file while an equivalent ungranted file is denied; context survives until
+   reap; no unsandboxed fallback on any failure path.
+
 ## Honest limits
 
 - Object substitution between validation and open is detected by the
@@ -67,6 +155,11 @@ keeps its process-group containment unchanged.
   proof.
 - Inheritable grants are for dedicated sandbox directories; descendants that
   inherit the ACE must be removed with the sandbox subtree before cleanup.
+- The process probe proves AppContainer confinement and a successful child run.
+  A granted-file positive process case additionally needs every ancestor of the
+  test object to grant the container SID; on hosts whose volume roots are
+  system-owned that cannot be arranged without unauthorized ancestor changes,
+  so it is reported BLOCKED rather than claimed.
 - Recovery records are durable only as far as the filesystem journal; the file
   data is flushed, the directory entry is not explicitly fsynced.
 - No claim is made about network capabilities: the container receives none.

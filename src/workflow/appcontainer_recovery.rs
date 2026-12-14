@@ -30,6 +30,7 @@ use winapi::um::accctrl::{
 };
 use winapi::um::aclapi::{GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo};
 use winapi::um::securitybaseapi::GetSecurityDescriptorDacl;
+use winapi::um::userenv::DeleteAppContainerProfile;
 use winapi::um::winbase::LocalFree;
 use winapi::um::winnt::{
     ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
@@ -42,7 +43,7 @@ use crate::workflow::appcontainer::{
 };
 
 /// Schema of the persisted record. Unknown versions are rejected as stale.
-pub const RECOVERY_SCHEMA_VERSION: u32 = 1;
+pub const RECOVERY_SCHEMA_VERSION: u32 = 2;
 
 /// One unresolved ACL restoration, durable across process restarts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +54,9 @@ pub struct RecoveryRecord {
     pub policy_digest: String,
     pub sid_string: String,
     pub profile_name: String,
+    /// True only when the profile was created by the recovering owner, so
+    /// recovery may finalize it after the last record is retired.
+    pub profile_created_by_owner: bool,
     pub object_path: String,
     pub volume_serial: u32,
     pub file_index: u64,
@@ -71,6 +75,7 @@ impl RecoveryRecord {
         policy_digest: String,
         sid_string: String,
         profile_name: String,
+        profile_created_by_owner: bool,
         object_path: PathBuf,
         object: ObjectId,
         access_mask: u32,
@@ -89,6 +94,7 @@ impl RecoveryRecord {
             policy_digest,
             sid_string,
             profile_name,
+            profile_created_by_owner,
             object_path: object_path.to_string_lossy().to_string(),
             volume_serial: object.volume_serial,
             file_index: object.file_index,
@@ -106,13 +112,14 @@ impl RecoveryRecord {
         let mut hasher = Sha256::new();
         hasher.update(
             format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 self.schema_version,
                 self.record_id,
                 self.created_at,
                 self.policy_digest,
                 self.sid_string,
                 self.profile_name,
+                self.profile_created_by_owner,
                 self.object_path,
                 self.volume_serial,
                 self.file_index,
@@ -192,11 +199,50 @@ impl RecoveryStore {
         self.root.join(format!("{id}.json"))
     }
 
-    /// Atomically publish a record: unique temporary file, flushed to disk,
-    /// then renamed over the final name.
+    fn staged_path_for(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.pending"))
+    }
+
+    /// Publish one record through the batch protocol (compatibility helper).
     pub fn persist(&self, record: &RecoveryRecord) -> Result<()> {
-        record.verify()?;
-        let final_path = self.path_for(&record.record_id);
+        let publication = self.publish_batch(std::slice::from_ref(record))?;
+        ensure!(
+            publication.complete(),
+            "recovery record staged but not committed: {publication:?}"
+        );
+        Ok(())
+    }
+
+    /// Crash-safe batch publication. Every record is first staged as a
+    /// flushed `.pending` file; only when all are staged are they renamed to
+    /// their final `.json` names. A partial result leaves each staged record
+    /// durable and recoverable and is never reported as success.
+    pub fn publish_batch(&self, records: &[RecoveryRecord]) -> Result<BatchPublication> {
+        for record in records {
+            record.verify()?;
+        }
+        let mut publication = BatchPublication {
+            durable: 0,
+            committed: 0,
+            total: records.len(),
+        };
+        for (index, record) in records.iter().enumerate() {
+            if injected_failure(false, index) || self.stage(record).is_err() {
+                return Ok(publication);
+            }
+            publication.durable += 1;
+        }
+        for (index, record) in records.iter().enumerate() {
+            if injected_failure(true, index) || self.commit(record).is_err() {
+                return Ok(publication);
+            }
+            publication.committed += 1;
+        }
+        Ok(publication)
+    }
+
+    fn stage(&self, record: &RecoveryRecord) -> Result<()> {
+        let staged = self.staged_path_for(&record.record_id);
         let tmp = self.root.join(format!(
             ".{}.{}.tmp",
             record.record_id,
@@ -214,7 +260,7 @@ impl RecoveryStore {
                 .context("cannot write recovery record")?;
             file.sync_all().context("cannot flush recovery record")?;
             drop(file);
-            std::fs::rename(&tmp, &final_path).context("cannot publish recovery record")
+            std::fs::rename(&tmp, &staged).context("cannot stage recovery record")
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -222,12 +268,22 @@ impl RecoveryStore {
         result
     }
 
+    fn commit(&self, record: &RecoveryRecord) -> Result<()> {
+        std::fs::rename(
+            self.staged_path_for(&record.record_id),
+            self.path_for(&record.record_id),
+        )
+        .context("cannot commit recovery record")
+    }
+
+    /// Load a record from its committed or staged form.
     pub fn load(&self, id: &str) -> Result<RecoveryRecord> {
-        ensure!(
-            !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
-            "recovery record id is not path-safe"
-        );
-        let path = self.path_for(id);
+        ensure!(valid_record_id(id), "recovery record id is not path-safe");
+        let path = if self.path_for(id).exists() {
+            self.path_for(id)
+        } else {
+            self.staged_path_for(id)
+        };
         let bytes = std::fs::read(&path)
             .with_context(|| format!("cannot read recovery record {}", path.display()))?;
         let record: RecoveryRecord =
@@ -240,25 +296,49 @@ impl RecoveryStore {
         Ok(record)
     }
 
+    /// Every durable record, committed or staged, deduplicated by id.
     pub fn pending(&self) -> Result<Vec<RecoveryRecord>> {
-        let mut records = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&self.root).context("cannot list recovery directory")? {
             let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "json")
+            if path
+                .extension()
+                .is_some_and(|ext| ext == "json" || ext == "pending")
                 && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
             {
-                records.push(self.load(id)?);
+                ids.insert(id.to_string());
             }
         }
-        records.sort_by(|left, right| left.record_id.cmp(&right.record_id));
-        Ok(records)
+        ids.iter().map(|id| self.load(id)).collect()
+    }
+
+    /// Retire a record in either publication state.
+    pub fn retire(&self, id: &str) -> Result<()> {
+        ensure!(valid_record_id(id), "recovery record id is not path-safe");
+        for path in [self.path_for(id), self.staged_path_for(id)] {
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("cannot retire recovery record {}", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records still bound to one profile identity.
+    fn pending_for_profile(&self, profile_name: &str) -> Result<usize> {
+        Ok(self
+            .pending()?
+            .iter()
+            .filter(|record| record.profile_name == profile_name)
+            .count())
     }
 
     /// Explicit bounded recovery. The object identity and the profile-derived
-    /// SID must still match the record before any DACL is touched.
+    /// SID must still match the record before any DACL is touched. After the
+    /// last record for a creator-owned profile is retired, the profile is
+    /// finalized.
     pub fn recover(&self, id: &str, max_attempts: usize) -> Result<RecoveryOutcome> {
-        let path = self.path_for(id);
-        if !path.exists() {
+        if !self.path_for(id).exists() && !self.staged_path_for(id).exists() {
             return Ok(RecoveryOutcome::AlreadyRecovered);
         }
         let record = self.load(id)?;
@@ -285,9 +365,84 @@ impl RecoveryStore {
             code == 0,
             "cannot restore recovered DACL: Win32 error {code}"
         );
-        std::fs::remove_file(&path).context("cannot retire recovered record")?;
+        drop(object);
+        self.retire(id)?;
+        self.finalize_profile(&record)?;
         Ok(RecoveryOutcome::Recovered)
     }
+
+    /// Delete a profile only when the record proves this owner created it and
+    /// no corresponding record remains. A still-missing profile is final.
+    fn finalize_profile(&self, record: &RecoveryRecord) -> Result<()> {
+        if !record.profile_created_by_owner || self.pending_for_profile(&record.profile_name)? != 0
+        {
+            return Ok(());
+        }
+        let name_w = wide(&record.profile_name);
+        let code = bounded_retry(|| unsafe { DeleteAppContainerProfile(name_w.as_ptr()) }, 2);
+        if code != 0 {
+            tracing::warn!(
+                hresult = %format!("{code:#010x}"),
+                profile = %record.profile_name,
+                "AppContainer profile finalization deferred; record is retired"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Result of a batch publication: how many records are durable (staged or
+/// committed) and how many reached their final committed name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchPublication {
+    pub durable: usize,
+    pub committed: usize,
+    pub total: usize,
+}
+
+impl BatchPublication {
+    /// True only when every record reached its committed name.
+    pub fn complete(&self) -> bool {
+        self.total > 0 && self.committed == self.total
+    }
+
+    /// True when every record is at least durably staged.
+    pub fn all_durable(&self) -> bool {
+        self.total > 0 && self.durable == self.total
+    }
+}
+
+fn valid_record_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static STAGE_FAIL_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static COMMIT_FAIL_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Test-only fault injection for publication phases.
+fn injected_failure(commit: bool, index: usize) -> bool {
+    #[cfg(test)]
+    {
+        if commit {
+            COMMIT_FAIL_AT.with(|cell| cell.get() == index)
+        } else {
+            STAGE_FAIL_AT.with(|cell| cell.get() == index)
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (commit, index);
+        false
+    }
+}
+
+#[cfg(test)]
+fn inject_publication_failure(stage_at: Option<usize>, commit_at: Option<usize>) {
+    STAGE_FAIL_AT.with(|cell| cell.set(stage_at.unwrap_or(usize::MAX)));
+    COMMIT_FAIL_AT.with(|cell| cell.set(commit_at.unwrap_or(usize::MAX)));
 }
 
 fn restore_dacl(handle: winapi::shared::ntdef::HANDLE, record: &RecoveryRecord) -> i32 {
@@ -411,6 +566,7 @@ mod unit_tests {
             "d".repeat(64),
             "S-1-15-2-1".to_string(),
             "probe".to_string(),
+            false,
             PathBuf::from(r"C:\probe"),
             ObjectId {
                 volume_serial: 1,
@@ -435,5 +591,88 @@ mod unit_tests {
             stale.verify().is_err(),
             "an unknown schema must be rejected"
         );
+    }
+
+    fn sample(index: u8) -> RecoveryRecord {
+        RecoveryRecord::new(
+            "d".repeat(64),
+            "S-1-15-2-1".to_string(),
+            "p388-unit".to_string(),
+            false,
+            PathBuf::from(format!(r"C:\probe\{index}")),
+            ObjectId {
+                volume_serial: 1,
+                file_index: index as u64,
+            },
+            winapi::um::winnt::FILE_GENERIC_READ,
+            0,
+            false,
+            vec![1, 2, 3, 4],
+        )
+        .expect("record")
+    }
+
+    fn store() -> (tempfile::TempDir, RecoveryStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RecoveryStore::open(&dir.path().join("recovery")).expect("store");
+        (dir, store)
+    }
+
+    #[test]
+    fn first_record_stage_failure_publishes_nothing() {
+        let (_dir, store) = store();
+        inject_publication_failure(Some(0), None);
+        let publication = store.publish_batch(&[sample(1), sample(2)]).expect("batch");
+        inject_publication_failure(None, None);
+        assert!(!publication.complete());
+        assert_eq!((publication.durable, publication.committed), (0, 0));
+        assert!(store.pending().expect("pending").is_empty());
+    }
+
+    #[test]
+    fn mid_batch_stage_failure_keeps_staged_records_recoverable() {
+        let (_dir, store) = store();
+        inject_publication_failure(Some(1), None);
+        let publication = store.publish_batch(&[sample(1), sample(2)]).expect("batch");
+        inject_publication_failure(None, None);
+        assert_eq!(
+            (
+                publication.durable,
+                publication.committed,
+                publication.total
+            ),
+            (1, 0, 2)
+        );
+        assert_eq!(
+            store.pending().expect("pending").len(),
+            1,
+            "the staged record is durable and loadable"
+        );
+    }
+
+    #[test]
+    fn commit_failure_leaves_every_record_durable() {
+        let (_dir, store) = store();
+        let records = [sample(1), sample(2)];
+        inject_publication_failure(None, Some(1));
+        let publication = store.publish_batch(&records).expect("batch");
+        inject_publication_failure(None, None);
+        assert_eq!((publication.durable, publication.committed), (2, 1));
+        assert_eq!(store.pending().expect("pending").len(), 2);
+        assert!(store.path_for(&records[0].record_id).exists());
+        assert!(store.staged_path_for(&records[1].record_id).exists());
+    }
+
+    #[test]
+    fn successful_batch_is_complete_and_retirement_removes_records() {
+        let (_dir, store) = store();
+        let records = [sample(1), sample(2)];
+        let publication = store.publish_batch(&records).expect("batch");
+        assert!(publication.complete() && publication.all_durable());
+        assert_eq!(store.pending().expect("pending").len(), 2);
+        for record in &records {
+            store.retire(&record.record_id).expect("retire");
+        }
+        assert!(store.pending().expect("pending").is_empty());
     }
 }

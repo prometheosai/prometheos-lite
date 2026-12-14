@@ -88,6 +88,7 @@ pub const SUBPROCESS_REVISION: &str = "v1";
 /// Poll interval for the child wait loop.
 pub(crate) const POLL: Duration = Duration::from_millis(5);
 /// Settle time for tree quiescence after termination / group sweeps.
+#[cfg(unix)]
 const SETTLE: Duration = Duration::from_millis(100);
 /// Buffer retain cap per stream equals the output budget; streams are
 /// counted independently and the sum enforces the total.
@@ -505,6 +506,80 @@ pub(crate) struct Containment {
     pgid: Option<i32>,
 }
 
+/// Bounded budget for proving a Job Object has no active processes.
+#[cfg(windows)]
+const JOB_TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(windows)]
+const JOB_POLL: Duration = Duration::from_millis(10);
+
+/// Active process count of a Job Object, queried from the kernel.
+#[cfg(windows)]
+fn job_active_processes(job: winapi::shared::ntdef::HANDLE) -> Result<u32> {
+    use winapi::um::jobapi2::QueryInformationJobObject;
+    use winapi::um::winnt::{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+    };
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAccountingInformation,
+            &mut info as *mut _ as *mut _,
+            std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        anyhow::bail!(
+            "cannot query Job Object accounting: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(info.ActiveProcesses)
+}
+
+/// Wait until the Job Object reports zero active processes. A timeout is a
+/// failure, never a silent success.
+#[cfg(windows)]
+fn wait_for_job_empty(job: winapi::shared::ntdef::HANDLE, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let active = job_active_processes(job)?;
+        if active == 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("Job Object still has {active} active process(es) after {timeout:?}");
+        }
+        std::thread::sleep(JOB_POLL);
+    }
+}
+
+/// Terminate a suspended child and wait (bounded) for the kernel to report it
+/// exited before any handle is released.
+#[cfg(windows)]
+fn terminate_process_and_wait(process: winapi::shared::ntdef::HANDLE) {
+    use winapi::um::minwinbase::STILL_ACTIVE;
+    use winapi::um::processthreadsapi::{GetExitCodeProcess, TerminateProcess};
+    let terminated = unsafe { TerminateProcess(process, 1) };
+    let deadline = Instant::now() + JOB_TERMINATION_TIMEOUT;
+    let mut code: u32 = STILL_ACTIVE;
+    loop {
+        let ok = unsafe { GetExitCodeProcess(process, &mut code) };
+        if ok != 0 && code != STILL_ACTIVE {
+            return;
+        }
+        if Instant::now() >= deadline {
+            tracing::error!(
+                terminated,
+                "suspended child did not terminate within the deadline"
+            );
+            return;
+        }
+        std::thread::sleep(JOB_POLL);
+    }
+}
+
 impl Containment {
     /// Create the Windows job / arm the Unix group install hook. Called
     /// before any process is spawned.
@@ -585,10 +660,9 @@ impl Containment {
         Ok(())
     }
 
-    /// Terminate the entire owned tree. The direct child is still reaped by
-    /// the caller's wait. After this returns, a descendant cannot be
-    /// expected to write anything further.
-    fn terminate(&mut self) {
+    /// Terminate the entire owned tree and prove it is empty before releasing
+    /// the Job Object handle. The direct child is still reaped by the caller.
+    fn terminate(&mut self) -> Result<()> {
         #[cfg(unix)]
         {
             if let Some(pgid) = self.pgid {
@@ -596,24 +670,32 @@ impl Containment {
                     libc::kill(-pgid, libc::SIGKILL);
                 }
             }
+            std::thread::sleep(SETTLE);
+            Ok(())
         }
         #[cfg(windows)]
         {
             if let Some(job) = self.job.take() {
-                let _ = unsafe { winapi::um::jobapi2::TerminateJobObject(job, 1) };
-                // Owned handle: close it once the tree is terminated.
+                let terminated = unsafe { winapi::um::jobapi2::TerminateJobObject(job, 1) };
+                let wait = wait_for_job_empty(job, JOB_TERMINATION_TIMEOUT);
                 unsafe {
                     winapi::um::handleapi::CloseHandle(job);
                 }
+                if terminated == 0 {
+                    tracing::warn!(
+                        error = %std::io::Error::last_os_error(),
+                        "TerminateJobObject failed; relying on verified exit"
+                    );
+                }
+                wait?;
             }
+            Ok(())
         }
-        std::thread::sleep(SETTLE);
     }
 
-    /// Terminate stragglers after normal direct-child exit: Windows is
-    /// handled by kill-on-job-close when the handle drops; Unix sweeps the
-    /// (possibly empty) group.
-    fn sweep_on_normal(&mut self) {
+    /// Terminate stragglers after normal direct-child exit, then prove the Job
+    /// Object is empty before closing it.
+    fn sweep_on_normal(&mut self) -> Result<()> {
         #[cfg(unix)]
         {
             if let Some(pgid) = self.pgid.take() {
@@ -625,17 +707,22 @@ impl Containment {
                     std::thread::sleep(SETTLE);
                 }
             }
+            Ok(())
         }
         #[cfg(windows)]
         {
-            // Dropping the handle fires JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            // for any descendant still running.
             if let Some(job) = self.job.take() {
+                let mut wait = wait_for_job_empty(job, Duration::from_millis(250));
+                if wait.is_err() {
+                    let _ = unsafe { winapi::um::jobapi2::TerminateJobObject(job, 1) };
+                    wait = wait_for_job_empty(job, JOB_TERMINATION_TIMEOUT);
+                }
                 unsafe {
                     winapi::um::handleapi::CloseHandle(job);
                 }
-                std::thread::sleep(SETTLE);
+                wait?;
             }
+            Ok(())
         }
     }
 }
@@ -643,9 +730,13 @@ impl Containment {
 #[cfg(windows)]
 impl Drop for Containment {
     fn drop(&mut self) {
-        // Last-resort sweep on any forgotten path: closing the handle
-        // kills the remaining tree (kill-on-job-close).
+        // Last-resort sweep on any forgotten path: terminate, prove empty,
+        // then close (kill-on-job-close remains the final backstop).
         if let Some(job) = self.job.take() {
+            let _ = unsafe { winapi::um::jobapi2::TerminateJobObject(job, 1) };
+            if let Err(error) = wait_for_job_empty(job, JOB_TERMINATION_TIMEOUT) {
+                tracing::error!(error = %error, "Job Object termination unproven at drop");
+            }
             unsafe {
                 winapi::um::handleapi::CloseHandle(job);
             }
@@ -790,12 +881,13 @@ impl SpawnedChild {
 
     /// Terminate the tree (containment), reap the direct child, then release
     /// the AppContainer context: profile, capabilities and ACL grants must
-    /// outlive the running child, so cleanup happens only after reaping.
+    /// outlive the running child, so cleanup happens only after a proven empty
+    /// Job Object.
     pub(crate) fn terminate_and_reap(&mut self) {
         match self {
             #[cfg(unix)]
             SpawnedChild::Unix { child, containment } => {
-                containment.terminate();
+                let _ = containment.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -805,9 +897,10 @@ impl SpawnedChild {
                 containment,
                 appcontainer,
             } => {
-                containment.terminate();
+                let termination = containment.terminate();
                 process.finish();
-                release_appcontainer(appcontainer);
+                log_order("child_reaped");
+                finish_appcontainer(appcontainer, termination);
             }
         }
     }
@@ -816,18 +909,21 @@ impl SpawnedChild {
     pub(crate) fn sweep_on_normal(&mut self) {
         match self {
             #[cfg(unix)]
-            SpawnedChild::Unix { containment, .. } => containment.sweep_on_normal(),
+            SpawnedChild::Unix { containment, .. } => {
+                let _ = containment.sweep_on_normal();
+            }
             #[cfg(windows)]
             SpawnedChild::Windows {
                 containment,
                 process,
                 appcontainer,
             } => {
-                containment.sweep_on_normal();
+                let termination = containment.sweep_on_normal();
                 // The process has already exited: release its handle now
                 // rather than leaking it per invocation.
                 process.finish();
-                release_appcontainer(appcontainer);
+                log_order("child_reaped");
+                finish_appcontainer(appcontainer, termination);
             }
         }
     }
@@ -846,16 +942,47 @@ impl SpawnedChild {
     }
 }
 
-/// Cleanup is idempotent (`Complete` is terminal). A failure keeps the context
-/// for a later bounded retry and any unresolved restoration is already backed
-/// by durable recovery records.
+/// Cleanup is idempotent (`Complete` is terminal). It runs only after the Job
+/// Object was proven empty; an unproven termination retains the profile for
+/// durable recovery instead of deleting it.
 #[cfg(windows)]
-fn release_appcontainer(appcontainer: &mut Option<AppContainerLease>) {
-    if let Some(context) = appcontainer.as_mut()
-        && let Err(error) = context.cleanup()
-    {
-        tracing::error!(error = %error, "AppContainer cleanup unresolved after child reap");
+fn finish_appcontainer(appcontainer: &mut Option<AppContainerLease>, termination: Result<()>) {
+    match termination {
+        Ok(()) => {
+            log_order("termination_verified");
+            if let Some(context) = appcontainer.as_mut()
+                && let Err(error) = context.cleanup()
+            {
+                tracing::error!(error = %error, "AppContainer cleanup unresolved after child reap");
+            }
+            log_order("appcontainer_cleanup");
+        }
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                "process tree termination unproven; retaining AppContainer profile"
+            );
+            if let Some(context) = appcontainer.as_mut() {
+                context.retain_profile_for_recovery();
+            }
+            log_order("termination_unproven");
+        }
     }
+}
+
+/// Test-only ordering trace proving ACL restoration happens after the tree is
+/// proven dead. A no-op outside unit tests.
+fn log_order(event: &'static str) {
+    #[cfg(all(test, windows))]
+    ORDER_LOG.with(|log| log.borrow_mut().push(event));
+    #[cfg(not(all(test, windows)))]
+    let _ = event;
+}
+
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static ORDER_LOG: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Drop for SpawnedChild {
@@ -1478,8 +1605,8 @@ pub(crate) fn spawn_contained(
     // terminate it immediately and fail closed.
     let armed = containment.arm(process_handle).is_ok();
     if !armed {
+        terminate_process_and_wait(process_handle);
         unsafe {
-            winapi::um::processthreadsapi::TerminateProcess(process_handle, 1);
             CloseHandle(process_handle);
             CloseHandle(thread_handle);
             if let Some(w) = stdin_parent_write {
@@ -1496,12 +1623,11 @@ pub(crate) fn spawn_contained(
     };
     if resumed == u32::MAX {
         let error = std::io::Error::last_os_error();
-        // The thread is still suspended and the child never ran: terminate
-        // it now, then return. Dropping `containment` below would also kill
-        // the tree via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, but we close the
-        // process handle explicitly so this failure path leaks nothing.
+        // The thread is still suspended and the child never ran: terminate it
+        // and wait for exit, then return. Dropping `containment` below also
+        // kills the tree via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+        terminate_process_and_wait(process_handle);
         unsafe {
-            winapi::um::processthreadsapi::TerminateProcess(process_handle, 1);
             CloseHandle(process_handle);
             if let Some(w) = stdin_parent_write {
                 CloseHandle(w);
@@ -1928,48 +2054,121 @@ mod appcontainer_child_tests {
     }
 
     /// Run `exe` inside a real AppContainer whose context grants traversal on
-    /// the probe directory, and return its exit code.
-    fn run_child(exe: &str, argv: &[String]) -> i32 {
-        let probe = tempfile::tempdir().expect("probe");
-        let recovery = tempfile::tempdir().expect("recovery");
-        let context = context(probe.path(), recovery.path());
+    /// the probe directory; return its exit code and captured stderr.
+    fn run_with(
+        exe: &str,
+        argv: &[String],
+        cwd: &Path,
+        context: AppContainerLaunchContext,
+    ) -> (i32, String) {
         let (out_r, out_w) = make_pipe().expect("pipe");
         let (err_r, err_w) = make_pipe().expect("pipe");
-        let (mut child, _) =
-            spawn_contained(exe, argv, probe.path(), out_w, err_w, false, Some(context))
-                .expect("spawn under AppContainer");
+        let (mut child, _) = spawn_contained(exe, argv, cwd, out_w, err_w, false, Some(context))
+            .expect("spawn under AppContainer");
         let out = spawn_drain(out_r, 64 * 1024);
         let err = spawn_drain(err_r, 64 * 1024);
         let code = wait_exit(&mut child);
         child.sweep_on_normal();
         let _ = out.finish();
-        let _ = err.finish();
-        code
+        let stderr = err.finish();
+        (code, String::from_utf8_lossy(&stderr.retained).to_string())
+    }
+
+    fn run_child(exe: &str, argv: &[String]) -> (i32, String) {
+        let probe = tempfile::tempdir().expect("probe");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(probe.path(), recovery.path());
+        run_with(exe, argv, probe.path(), context)
     }
 
     #[test]
     fn appcontainer_child_runs_but_cannot_read_ungranted_files() {
         let readable = tempfile::tempdir().expect("readable");
         let target = readable.path().join("target.txt");
-        std::fs::write(&target, b"PR388-PROBE").expect("target");
+        std::fs::write(&target, b"PR388 PROBE").expect("target");
         // The parent can read it...
-        assert_eq!(std::fs::read(&target).expect("parent read"), b"PR388-PROBE");
+        assert_eq!(std::fs::read(&target).expect("parent read"), b"PR388 PROBE");
         // ...but the AppContainer child has no SID ACE for it.
         let argv = vec![
-            "PR388-PROBE".to_string(),
+            "PR388 PROBE".to_string(),
             target.to_string_lossy().to_string(),
         ];
         assert_ne!(
-            run_child(&system32("find.exe"), &argv),
+            run_child(&system32("find.exe"), &argv).0,
             0,
             "the AppContainer child cannot read a file the parent can"
         );
         // Positive control: the same child machinery executes successfully.
         let argv = vec!["/C".to_string(), "exit".to_string(), "0".to_string()];
         assert_eq!(
-            run_child(&system32("cmd.exe"), &argv),
+            run_child(&system32("cmd.exe"), &argv).0,
             0,
             "the AppContainer child runs and exits successfully"
         );
+    }
+
+    #[test]
+    fn job_tree_is_proven_empty_before_appcontainer_cleanup() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let (out_r, out_w) = make_pipe().expect("pipe");
+        let (err_r, err_w) = make_pipe().expect("pipe");
+        // `start /b` leaves a grandchild running after cmd exits.
+        let argv = vec![
+            "/C".to_string(),
+            "start".to_string(),
+            "/b".to_string(),
+            "ping".to_string(),
+            "-n".to_string(),
+            "30".to_string(),
+            "127.0.0.1".to_string(),
+        ];
+        ORDER_LOG.with(|log| log.borrow_mut().clear());
+        let (mut child, _) = spawn_contained(
+            &system32("cmd.exe"),
+            &argv,
+            workspace.path(),
+            out_w,
+            err_w,
+            false,
+            Some(context),
+        )
+        .expect("spawn tree");
+        let out = spawn_drain(out_r, 64 * 1024);
+        let err = spawn_drain(err_r, 64 * 1024);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while child.try_wait().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cmd did not exit within the deadline"
+            );
+            std::thread::sleep(POLL);
+        }
+        let active = match &child {
+            SpawnedChild::Windows { containment, .. } => containment
+                .job
+                .map(job_active_processes)
+                .transpose()
+                .expect("job query")
+                .unwrap_or(0),
+        };
+        assert!(
+            active >= 1,
+            "the grandchild must still be in the Job Object: {active}"
+        );
+        child.sweep_on_normal();
+        let order = ORDER_LOG.with(|log| log.borrow().clone());
+        let position = |event: &str| order.iter().position(|entry| *entry == event);
+        assert!(
+            position("termination_verified").is_some(),
+            "termination is proven: {order:?}"
+        );
+        assert!(
+            position("child_reaped").unwrap() < position("appcontainer_cleanup").unwrap(),
+            "AppContainer cleanup strictly after reap: {order:?}"
+        );
+        let _ = out.finish();
+        let _ = err.finish();
     }
 }

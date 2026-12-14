@@ -410,6 +410,30 @@ fn profile_ownership_is_exclusive_and_standalone_drop_cleans_up() {
 }
 
 #[test]
+fn inheritable_grant_requires_an_empty_directory() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let recovery = tempfile::tempdir().expect("recovery");
+    let dir = workspace.path().join("sandbox");
+    std::fs::create_dir(&dir).expect("dir");
+    std::fs::write(dir.join("child.txt"), b"x").expect("child");
+    let baseline = dacl_sddl(&dir);
+    let authority = authority(&[], &[]);
+    let mut context = context(workspace.path(), recovery.path(), &authority);
+    assert!(
+        context
+            .grant(&authority, &dir, FsAccess::ReadWrite, true)
+            .is_err(),
+        "a non-empty directory must be refused for an inheritable grant"
+    );
+    assert_eq!(
+        dacl_sddl(&dir),
+        baseline,
+        "the refusal happens before any ACL mutation"
+    );
+    context.cleanup().expect("cleanup");
+}
+
+#[test]
 fn restore_targets_the_retained_handle_after_path_substitution() {
     let workspace = tempfile::tempdir().expect("workspace");
     let recovery = tempfile::tempdir().expect("recovery");
