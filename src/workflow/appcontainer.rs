@@ -1453,9 +1453,7 @@ impl AppContainerLaunchContext {
         // Every DACL is restored. Confirm terminal cleanup before the durable
         // invocation state is retired: a failed profile deletion stays
         // recoverable instead of being reported as success.
-        if let Err(error) = self.sandbox.delete_owned_profile() {
-            return Err(error);
-        }
+        self.sandbox.delete_owned_profile()?;
         for id in self.recovery_records.clone() {
             match self.recovery.retire(&id) {
                 Ok(()) => self.recovery_records.retain(|kept| kept != &id),
