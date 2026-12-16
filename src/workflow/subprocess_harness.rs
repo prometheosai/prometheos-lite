@@ -500,6 +500,10 @@ impl DrainHandle {
 pub(crate) struct Containment {
     #[cfg(windows)]
     job: Option<winapi::shared::ntdef::HANDLE>,
+    /// Authoritative termination state: a missing job handle is never proof
+    /// of termination.
+    #[cfg(windows)]
+    termination_unproven: bool,
     /// Process group id once spawned (Unix only): equals the child's pid
     /// because `setsid` made it a session/group leader.
     #[cfg(unix)]
@@ -512,6 +516,62 @@ const JOB_TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(windows)]
 const JOB_POLL: Duration = Duration::from_millis(10);
 
+/// Kernel wait primitive (`synchapi` is not vendored in this crate).
+#[cfg(windows)]
+mod win_wait {
+    use winapi::shared::minwindef::DWORD;
+    use winapi::shared::ntdef::HANDLE;
+    pub const WAIT_OBJECT_0: DWORD = 0;
+    pub const WAIT_TIMEOUT: DWORD = 258;
+    unsafe extern "system" {
+        pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    }
+}
+
+/// Bounded wait on a kernel handle. A timeout is an explicit failure, never a
+/// silent success. Test injection can force it so the failure path is real.
+#[cfg(windows)]
+fn wait_handle(handle: winapi::shared::ntdef::HANDLE, timeout: Duration) -> Result<()> {
+    #[cfg(test)]
+    if FORCE_WAIT_TIMEOUT.with(|forced| forced.get()) {
+        anyhow::bail!("forced wait timeout (test injection)");
+    }
+    let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let wait = unsafe { win_wait::WaitForSingleObject(handle, millis) };
+    if wait != win_wait::WAIT_OBJECT_0 {
+        anyhow::bail!("bounded wait failed or timed out (wait={wait})");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static FORCE_WAIT_TIMEOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_ARM_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_RESUME_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_JOB_QUERY_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, windows))]
+fn force_job_query_failure(force: bool) {
+    FORCE_JOB_QUERY_FAILURE.with(|cell| cell.set(force));
+}
+
+#[cfg(all(test, windows))]
+fn force_wait_timeout(force: bool) {
+    FORCE_WAIT_TIMEOUT.with(|cell| cell.set(force));
+}
+
+#[cfg(all(test, windows))]
+fn force_arm_failure(force: bool) {
+    FORCE_ARM_FAILURE.with(|cell| cell.set(force));
+}
+
+#[cfg(all(test, windows))]
+fn force_resume_failure(force: bool) {
+    FORCE_RESUME_FAILURE.with(|cell| cell.set(force));
+}
+
 /// Active process count of a Job Object, queried from the kernel.
 #[cfg(windows)]
 fn job_active_processes(job: winapi::shared::ntdef::HANDLE) -> Result<u32> {
@@ -519,6 +579,10 @@ fn job_active_processes(job: winapi::shared::ntdef::HANDLE) -> Result<u32> {
     use winapi::um::winnt::{
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
     };
+    #[cfg(test)]
+    if FORCE_JOB_QUERY_FAILURE.with(|cell| cell.get()) {
+        anyhow::bail!("forced Job Object query failure (test injection)");
+    }
     let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         QueryInformationJobObject(
@@ -556,28 +620,22 @@ fn wait_for_job_empty(job: winapi::shared::ntdef::HANDLE, timeout: Duration) -> 
 }
 
 /// Terminate a suspended child and wait (bounded) for the kernel to report it
-/// exited before any handle is released.
+/// exited. Returns an explicit failure on timeout; the caller preserves handle
+/// ownership when termination is unconfirmed.
 #[cfg(windows)]
-fn terminate_process_and_wait(process: winapi::shared::ntdef::HANDLE) {
-    use winapi::um::minwinbase::STILL_ACTIVE;
-    use winapi::um::processthreadsapi::{GetExitCodeProcess, TerminateProcess};
+fn terminate_process_and_wait(process: winapi::shared::ntdef::HANDLE) -> Result<()> {
+    use winapi::um::processthreadsapi::TerminateProcess;
     let terminated = unsafe { TerminateProcess(process, 1) };
-    let deadline = Instant::now() + JOB_TERMINATION_TIMEOUT;
-    let mut code: u32 = STILL_ACTIVE;
-    loop {
-        let ok = unsafe { GetExitCodeProcess(process, &mut code) };
-        if ok != 0 && code != STILL_ACTIVE {
-            return;
-        }
-        if Instant::now() >= deadline {
-            tracing::error!(
-                terminated,
-                "suspended child did not terminate within the deadline"
-            );
-            return;
-        }
-        std::thread::sleep(JOB_POLL);
+    if terminated == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "TerminateProcess failed; waiting for an authoritative exit"
+        );
     }
+    wait_handle(process, JOB_TERMINATION_TIMEOUT)
+        .context("suspended child termination unconfirmed")?;
+    log_order("suspended_child_terminated");
+    Ok(())
 }
 
 impl Containment {
@@ -587,6 +645,8 @@ impl Containment {
         Self {
             #[cfg(windows)]
             job: None,
+            #[cfg(windows)]
+            termination_unproven: false,
             #[cfg(unix)]
             pgid: None,
         }
@@ -640,6 +700,13 @@ impl Containment {
         use winapi::um::jobapi2::AssignProcessToJobObject;
         let job = Self::create_job()
             .with_context(|| "containment job initialization failed".to_string())?;
+        #[cfg(all(test, windows))]
+        if FORCE_ARM_FAILURE.with(|cell| cell.get()) {
+            unsafe {
+                winapi::um::handleapi::CloseHandle(job);
+            }
+            anyhow::bail!("forced Job Object assignment failure (test injection)");
+        }
         let assigned = unsafe { AssignProcessToJobObject(job, process) };
         if assigned == 0 {
             unsafe {
@@ -661,7 +728,8 @@ impl Containment {
     }
 
     /// Terminate the entire owned tree and prove it is empty before releasing
-    /// the Job Object handle. The direct child is still reaped by the caller.
+    /// the Job Object handle. On failure the handle and the unproven state are
+    /// retained: a missing handle is never treated as proof.
     fn terminate(&mut self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -675,21 +743,35 @@ impl Containment {
         }
         #[cfg(windows)]
         {
-            if let Some(job) = self.job.take() {
+            if let Some(job) = self.job {
                 let terminated = unsafe { winapi::um::jobapi2::TerminateJobObject(job, 1) };
-                let wait = wait_for_job_empty(job, JOB_TERMINATION_TIMEOUT);
-                unsafe {
-                    winapi::um::handleapi::CloseHandle(job);
+                match wait_for_job_empty(job, JOB_TERMINATION_TIMEOUT) {
+                    Ok(()) => {
+                        unsafe {
+                            winapi::um::handleapi::CloseHandle(job);
+                        }
+                        self.job = None;
+                        self.termination_unproven = false;
+                        if terminated == 0 {
+                            tracing::warn!(
+                                error = %std::io::Error::last_os_error(),
+                                "TerminateJobObject failed; relying on verified exit"
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.termination_unproven = true;
+                        Err(error.context("Job Object termination unproven"))
+                    }
                 }
-                if terminated == 0 {
-                    tracing::warn!(
-                        error = %std::io::Error::last_os_error(),
-                        "TerminateJobObject failed; relying on verified exit"
-                    );
-                }
-                wait?;
+            } else if self.termination_unproven {
+                Err(anyhow::anyhow!(
+                    "process termination remains unproven; no authoritative handle"
+                ))
+            } else {
+                Ok(())
             }
-            Ok(())
         }
     }
 
@@ -711,18 +793,33 @@ impl Containment {
         }
         #[cfg(windows)]
         {
-            if let Some(job) = self.job.take() {
+            if let Some(job) = self.job {
                 let mut wait = wait_for_job_empty(job, Duration::from_millis(250));
                 if wait.is_err() {
                     let _ = unsafe { winapi::um::jobapi2::TerminateJobObject(job, 1) };
                     wait = wait_for_job_empty(job, JOB_TERMINATION_TIMEOUT);
                 }
-                unsafe {
-                    winapi::um::handleapi::CloseHandle(job);
+                match wait {
+                    Ok(()) => {
+                        unsafe {
+                            winapi::um::handleapi::CloseHandle(job);
+                        }
+                        self.job = None;
+                        self.termination_unproven = false;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.termination_unproven = true;
+                        Err(error.context("Job Object sweep unproven"))
+                    }
                 }
-                wait?;
+            } else if self.termination_unproven {
+                Err(anyhow::anyhow!(
+                    "process termination remains unproven; no authoritative handle"
+                ))
+            } else {
+                Ok(())
             }
-            Ok(())
         }
     }
 }
@@ -898,9 +995,9 @@ impl SpawnedChild {
                 appcontainer,
             } => {
                 let termination = containment.terminate();
-                process.finish();
+                let exit = process.finish();
                 log_order("child_reaped");
-                finish_appcontainer(appcontainer, termination);
+                finish_appcontainer(appcontainer, termination.and(exit));
             }
         }
     }
@@ -919,11 +1016,9 @@ impl SpawnedChild {
                 appcontainer,
             } => {
                 let termination = containment.sweep_on_normal();
-                // The process has already exited: release its handle now
-                // rather than leaking it per invocation.
-                process.finish();
+                let exit = process.finish();
                 log_order("child_reaped");
-                finish_appcontainer(appcontainer, termination);
+                finish_appcontainer(appcontainer, termination.and(exit));
             }
         }
     }
@@ -950,20 +1045,21 @@ fn finish_appcontainer(appcontainer: &mut Option<AppContainerLease>, termination
     match termination {
         Ok(()) => {
             log_order("termination_verified");
-            if let Some(context) = appcontainer.as_mut()
-                && let Err(error) = context.cleanup()
-            {
-                tracing::error!(error = %error, "AppContainer cleanup unresolved after child reap");
+            if let Some(context) = appcontainer.as_mut() {
+                context.clear_termination_hold();
+                if let Err(error) = context.cleanup() {
+                    tracing::error!(error = %error, "AppContainer cleanup unresolved after child reap");
+                }
             }
             log_order("appcontainer_cleanup");
         }
         Err(error) => {
             tracing::error!(
                 error = %error,
-                "process tree termination unproven; retaining AppContainer profile"
+                "process tree termination unproven; blocking AppContainer ACL restoration"
             );
             if let Some(context) = appcontainer.as_mut() {
-                context.retain_profile_for_recovery();
+                context.hold_for_unproven_termination();
             }
             log_order("termination_unproven");
         }
@@ -996,38 +1092,50 @@ impl Drop for SpawnedChild {
 #[cfg(windows)]
 impl WinProcess {
     /// Poll once: `None` = still running, `Some(exit code)` = exited.
-    /// `GetExitCodeProcess` returns `STILL_ACTIVE` while the process runs.
+    ///
+    /// Liveness comes from a zero-time wait on the process object, not from
+    /// the exit-code value: exit code 259 (`STILL_ACTIVE`) is also a legitimate
+    /// exit status and must not be confused with a running process.
     fn try_wait(&self) -> Option<i32> {
-        use winapi::um::minwinbase::STILL_ACTIVE;
         use winapi::um::processthreadsapi::GetExitCodeProcess;
 
         if self.process.is_null() {
             return Some(0);
         }
+        let wait = unsafe { win_wait::WaitForSingleObject(self.process, 0) };
+        if wait == win_wait::WAIT_TIMEOUT {
+            return None;
+        }
         let mut code: u32 = 0;
         let ok = unsafe { GetExitCodeProcess(self.process, &mut code) };
-        if ok == 0 || code == STILL_ACTIVE {
+        if ok == 0 {
             return None;
         }
         Some(code as i32)
     }
 
-    /// Wait for the (possibly job-terminated) process to exit, then release
-    /// the handle exactly once.
-    fn finish(&mut self) {
+    /// Wait (bounded) for the process object to signal, read its exit status,
+    /// then release the handle exactly once. On timeout the handle is kept.
+    fn finish(&mut self) -> Result<()> {
+        use winapi::um::processthreadsapi::GetExitCodeProcess;
+
         if self.process.is_null() {
-            return;
+            return Ok(());
         }
-        loop {
-            if self.try_wait().is_some() {
-                break;
-            }
-            std::thread::sleep(POLL);
-        }
+        wait_handle(self.process, JOB_TERMINATION_TIMEOUT)
+            .context("direct child did not exit within the deadline")?;
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(self.process, &mut code) };
+        anyhow::ensure!(
+            ok != 0,
+            "cannot read direct child exit status: {}",
+            std::io::Error::last_os_error()
+        );
         unsafe {
             winapi::um::handleapi::CloseHandle(self.process);
         }
         self.process = std::ptr::null_mut();
+        Ok(())
     }
 }
 
@@ -1605,9 +1713,16 @@ pub(crate) fn spawn_contained(
     // terminate it immediately and fail closed.
     let armed = containment.arm(process_handle).is_ok();
     if !armed {
-        terminate_process_and_wait(process_handle);
+        match terminate_process_and_wait(process_handle) {
+            Ok(()) => unsafe {
+                CloseHandle(process_handle);
+            },
+            Err(error) => tracing::error!(
+                error = %error,
+                "preserving suspended process handle: termination unconfirmed"
+            ),
+        }
         unsafe {
-            CloseHandle(process_handle);
             CloseHandle(thread_handle);
             if let Some(w) = stdin_parent_write {
                 CloseHandle(w);
@@ -1617,6 +1732,13 @@ pub(crate) fn spawn_contained(
             "subprocess containment unavailable: job assignment failed; process never ran"
         ));
     }
+    #[cfg(all(test, windows))]
+    let resumed = if FORCE_RESUME_FAILURE.with(|cell| cell.get()) {
+        u32::MAX
+    } else {
+        unsafe { ResumeThread(thread_handle) }
+    };
+    #[cfg(not(all(test, windows)))]
     let resumed = unsafe { ResumeThread(thread_handle) };
     unsafe {
         CloseHandle(thread_handle);
@@ -1626,9 +1748,16 @@ pub(crate) fn spawn_contained(
         // The thread is still suspended and the child never ran: terminate it
         // and wait for exit, then return. Dropping `containment` below also
         // kills the tree via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
-        terminate_process_and_wait(process_handle);
+        match terminate_process_and_wait(process_handle) {
+            Ok(()) => unsafe {
+                CloseHandle(process_handle);
+            },
+            Err(error) => tracing::error!(
+                error = %error,
+                "preserving suspended process handle: termination unconfirmed"
+            ),
+        }
         unsafe {
-            CloseHandle(process_handle);
             if let Some(w) = stdin_parent_write {
                 CloseHandle(w);
             }
@@ -2168,6 +2297,194 @@ mod appcontainer_child_tests {
             position("child_reaped").unwrap() < position("appcontainer_cleanup").unwrap(),
             "AppContainer cleanup strictly after reap: {order:?}"
         );
+        let _ = out.finish();
+        let _ = err.finish();
+    }
+
+    fn spawn_cmd(
+        argv: &[String],
+        workspace: &Path,
+        context: AppContainerLaunchContext,
+    ) -> (SpawnedChild, DrainHandle, DrainHandle) {
+        let (out_r, out_w) = make_pipe().expect("pipe");
+        let (err_r, err_w) = make_pipe().expect("pipe");
+        let (child, _) = spawn_contained(
+            &system32("cmd.exe"),
+            argv,
+            workspace,
+            out_w,
+            err_w,
+            false,
+            Some(context),
+        )
+        .expect("spawn contained child");
+        (
+            child,
+            spawn_drain(out_r, 64 * 1024),
+            spawn_drain(err_r, 64 * 1024),
+        )
+    }
+
+    fn long_running() -> Vec<String> {
+        vec![
+            "/C".to_string(),
+            "ping".to_string(),
+            "-n".to_string(),
+            "30".to_string(),
+            "127.0.0.1".to_string(),
+        ]
+    }
+
+    #[test]
+    fn unproven_job_termination_is_retried_and_blocks_cleanup() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let (mut child, out, err) = spawn_cmd(&long_running(), workspace.path(), context);
+        force_job_query_failure(true);
+        child.terminate_and_reap();
+        assert_eq!(
+            child.appcontainer_state(),
+            Some(LifecycleState::Active),
+            "cleanup is blocked while termination is unproven"
+        );
+        force_job_query_failure(false);
+        child.terminate_and_reap();
+        assert_eq!(
+            child.appcontainer_state(),
+            Some(LifecycleState::Complete),
+            "a verified retry releases the context"
+        );
+        let _ = out.finish();
+        let _ = err.finish();
+    }
+
+    #[test]
+    fn unconfirmed_child_exit_is_retried_and_blocks_cleanup() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let (mut child, out, err) = spawn_cmd(&long_running(), workspace.path(), context);
+        force_wait_timeout(true);
+        child.terminate_and_reap();
+        assert_eq!(
+            child.appcontainer_state(),
+            Some(LifecycleState::Active),
+            "an unconfirmed direct-child exit blocks cleanup"
+        );
+        force_wait_timeout(false);
+        child.terminate_and_reap();
+        assert_eq!(child.appcontainer_state(), Some(LifecycleState::Complete));
+        let _ = out.finish();
+        let _ = err.finish();
+    }
+
+    #[test]
+    fn unproven_termination_at_drop_keeps_acl_and_recovery_restores() {
+        use crate::workflow::appcontainer_recovery::RecoveryOutcome;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let profile = context.profile_name().to_string();
+        let record_id = context.recovery_record_ids()[0].clone();
+        let (child, out, err) = spawn_cmd(&long_running(), workspace.path(), context);
+        force_wait_timeout(true);
+        drop(child);
+        force_wait_timeout(false);
+        assert!(
+            profile_exists(&profile),
+            "an unproven termination must keep the profile"
+        );
+        let store = RecoveryStore::open(&recovery.path().join("records")).expect("store");
+        assert_eq!(
+            store.recover(&record_id, 3).expect("durable recovery"),
+            RecoveryOutcome::Recovered
+        );
+        assert!(
+            !profile_exists(&profile),
+            "recovery finalizes the creator-owned profile"
+        );
+        let _ = out.finish();
+        let _ = err.finish();
+    }
+
+    #[test]
+    fn failed_job_assignment_terminates_the_suspended_child() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let (out_r, out_w) = make_pipe().expect("pipe");
+        let (err_r, err_w) = make_pipe().expect("pipe");
+        ORDER_LOG.with(|log| log.borrow_mut().clear());
+        force_arm_failure(true);
+        let result = spawn_contained(
+            &system32("cmd.exe"),
+            &["/C".to_string(), "exit".to_string(), "0".to_string()],
+            workspace.path(),
+            out_w,
+            err_w,
+            false,
+            Some(context),
+        );
+        force_arm_failure(false);
+        assert!(result.is_err(), "failed job assignment fails closed");
+        let order = ORDER_LOG.with(|log| log.borrow().clone());
+        assert!(
+            order.contains(&"suspended_child_terminated"),
+            "the suspended child is terminated before handles are released: {order:?}"
+        );
+        let out = spawn_drain(out_r, 64 * 1024);
+        let err = spawn_drain(err_r, 64 * 1024);
+        let _ = out.finish();
+        let _ = err.finish();
+    }
+
+    #[test]
+    fn failed_resume_terminates_the_suspended_child() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let (out_r, out_w) = make_pipe().expect("pipe");
+        let (err_r, err_w) = make_pipe().expect("pipe");
+        ORDER_LOG.with(|log| log.borrow_mut().clear());
+        force_resume_failure(true);
+        let result = spawn_contained(
+            &system32("cmd.exe"),
+            &["/C".to_string(), "exit".to_string(), "0".to_string()],
+            workspace.path(),
+            out_w,
+            err_w,
+            false,
+            Some(context),
+        );
+        force_resume_failure(false);
+        assert!(result.is_err(), "failed resume fails closed");
+        let order = ORDER_LOG.with(|log| log.borrow().clone());
+        assert!(
+            order.contains(&"suspended_child_terminated"),
+            "the suspended child is terminated before handles are released: {order:?}"
+        );
+        let out = spawn_drain(out_r, 64 * 1024);
+        let err = spawn_drain(err_r, 64 * 1024);
+        let _ = out.finish();
+        let _ = err.finish();
+    }
+
+    #[test]
+    fn exit_status_259_is_not_mistaken_for_liveness() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let context = context(workspace.path(), recovery.path());
+        let argv = vec!["/C".to_string(), "exit".to_string(), "259".to_string()];
+        let (mut child, out, err) = spawn_cmd(&argv, workspace.path(), context);
+        assert_eq!(
+            wait_exit(&mut child),
+            259,
+            "exit code 259 is a status, not a sign of a running process"
+        );
+        child.sweep_on_normal();
+        assert_eq!(child.appcontainer_state(), Some(LifecycleState::Complete));
         let _ = out.finish();
         let _ = err.finish();
     }

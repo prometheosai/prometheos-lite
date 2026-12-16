@@ -53,7 +53,7 @@ use winapi::um::winnt::{
     UNPROTECTED_DACL_SECURITY_INFORMATION, WRITE_DAC,
 };
 
-use crate::workflow::appcontainer_recovery::{BatchPublication, RecoveryRecord, RecoveryStore};
+use crate::workflow::appcontainer_recovery::{RecoveryRecord, RecoveryStore};
 use crate::workflow::portable_state::AuthoritySnapshot;
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`: the profile exists, so derive it.
@@ -194,6 +194,8 @@ pub(crate) fn derive_profile_sid_string(name: &str) -> Result<String> {
 struct ProfileOwner {
     name: Vec<u16>,
     armed: bool,
+    /// While true, `Drop` must not delete the profile (unproven termination).
+    suppressed: bool,
 }
 
 impl ProfileOwner {
@@ -213,7 +215,7 @@ impl ProfileOwner {
 
 impl Drop for ProfileOwner {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed || self.suppressed {
             return;
         }
         let code = bounded_retry(|| delete_profile_attempt(&self.name), DELETE_ATTEMPTS);
@@ -259,6 +261,7 @@ impl AppContainerSandbox {
             Some(ProfileOwner {
                 name: name_w.clone(),
                 armed: true,
+                suppressed: false,
             })
         } else {
             None
@@ -331,6 +334,20 @@ impl AppContainerSandbox {
         if let Some(mut owner) = self.profile.take() {
             owner.armed = false;
             drop(owner);
+        }
+    }
+
+    /// Keep the owned profile alive while process termination is unproven.
+    fn suppress_profile_deletion(&mut self) {
+        if let Some(owner) = self.profile.as_mut() {
+            owner.suppressed = true;
+        }
+    }
+
+    /// A later verified termination permits normal profile cleanup again.
+    fn resume_profile_deletion(&mut self) {
+        if let Some(owner) = self.profile.as_mut() {
+            owner.suppressed = false;
         }
     }
 }
@@ -524,50 +541,86 @@ fn same_path(left: &str, right: &Path) -> bool {
 }
 
 /// True when the directory behind the retained handle has no entries other
-/// than `.` and `..`. Queried on the handle, never by pathname, so a
-/// concurrent rename cannot make a non-empty directory look empty.
+/// than `.` and `..`. Queried on the handle, never by pathname. This is a
+/// point-in-time observation: concurrent mutation is unsupported and the
+/// caller re-checks after installing an inheritable ACE (best effort, no
+/// race-freedom claim).
 fn directory_is_empty(handle: HANDLE) -> Result<bool> {
     /// `ERROR_NO_MORE_FILES`: the enumeration returned no entries.
     const ERROR_NO_MORE_FILES: i32 = 18;
-    use winapi::um::fileapi::FILE_ID_BOTH_DIR_INFO;
-    use winapi::um::minwinbase::FileIdBothDirectoryInfo;
+    /// `ERROR_MORE_DATA`: the buffer holds a partial page; continue.
+    const ERROR_MORE_DATA: i32 = 234;
+    use winapi::um::minwinbase::FileIdBothDirectoryRestartInfo;
     use winapi::um::winbase::GetFileInformationByHandleEx;
 
-    let mut buffer = vec![0u8; 64 * 1024];
+    // Aligned storage for FILE_ID_BOTH_DIR_INFO records (u64 alignment).
+    let mut buffer = vec![0u64; 8 * 1024];
     let ok = unsafe {
         GetFileInformationByHandleEx(
             handle,
-            FileIdBothDirectoryInfo,
+            FileIdBothDirectoryRestartInfo,
             buffer.as_mut_ptr() as *mut _,
-            buffer.len() as u32,
+            (buffer.len() * std::mem::size_of::<u64>()) as u32,
         )
     };
     if ok == 0 {
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
-            return Ok(true);
-        }
-        return Err(error).context("cannot enumerate directory entries");
+        return match error.raw_os_error() {
+            Some(ERROR_NO_MORE_FILES) => Ok(true),
+            // A full page cannot consist only of `.` and `..`.
+            Some(ERROR_MORE_DATA) => Ok(false),
+            _ => Err(error).context("cannot enumerate directory entries"),
+        };
     }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            buffer.as_ptr() as *const u8,
+            buffer.len() * std::mem::size_of::<u64>(),
+        )
+    };
+    directory_page_is_empty(bytes)
+}
+
+/// Parse one `FILE_ID_BOTH_DIR_INFO` page defensively: every record offset and
+/// name length is checked against the returned byte count.
+fn directory_page_is_empty(bytes: &[u8]) -> Result<bool> {
+    use winapi::um::fileapi::FILE_ID_BOTH_DIR_INFO;
+
+    let header = std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>();
     let name_offset = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    if bytes.is_empty() {
+        return Ok(true);
+    }
     let mut offset = 0usize;
     loop {
-        let base = unsafe { buffer.as_ptr().add(offset) };
+        ensure!(
+            offset + header <= bytes.len(),
+            "directory record at {offset} exceeds the {}-byte buffer",
+            bytes.len()
+        );
+        let base = unsafe { bytes.as_ptr().add(offset) };
         let info = unsafe { &*(base as *const FILE_ID_BOTH_DIR_INFO) };
+        let name_len = info.FileNameLength as usize;
+        ensure!(
+            name_len.is_multiple_of(2) && offset + name_offset + name_len <= bytes.len(),
+            "directory record name at {offset} exceeds the buffer"
+        );
         let name = unsafe {
-            std::slice::from_raw_parts(
-                base.add(name_offset) as *const u16,
-                info.FileNameLength as usize / 2,
-            )
+            std::slice::from_raw_parts(base.add(name_offset) as *const u16, name_len / 2)
         };
         let name = String::from_utf16_lossy(name);
         if name != "." && name != ".." {
             return Ok(false);
         }
-        if info.NextEntryOffset == 0 {
+        let next = info.NextEntryOffset as usize;
+        if next == 0 {
             return Ok(true);
         }
-        offset += info.NextEntryOffset as usize;
+        ensure!(
+            next >= header && offset + next <= bytes.len(),
+            "directory record next offset {next} from {offset} exceeds the buffer"
+        );
+        offset += next;
     }
 }
 
@@ -670,6 +723,9 @@ struct AclGrant {
     /// Stable durable-record identity, reused across publication retries so a
     /// retry never duplicates recovery material.
     record_id: Option<String>,
+    /// Explicit restoration progress: the ACE was installed and has not yet
+    /// been restored.
+    installed: bool,
 }
 
 #[cfg(test)]
@@ -705,8 +761,10 @@ fn set_security_dacl(handle: HANDLE, dacl: *mut ACL, flags: u32) -> u32 {
 }
 
 impl AclGrant {
-    fn install(path: &Path, sid: PSID, access_mask: DWORD, inherit: bool) -> Result<Self> {
-        ensure!(!sid.is_null(), "ACL grant requires a non-null SID");
+    /// Phase 1: pin the object, capture the exact prior DACL and validate the
+    /// inheritance preconditions. **No ACL is modified**; the durable record
+    /// must be published before [`AclGrant::apply`].
+    fn plan(path: &Path, inherit: bool) -> Result<Self> {
         let object = ObjectHandle::open(path)?;
         if inherit {
             ensure!(
@@ -721,7 +779,22 @@ impl AclGrant {
             );
         }
         let original = OriginalAcl::capture(object.handle())?;
-        let old_dacl = original.dacl()?;
+        Ok(Self {
+            object,
+            original,
+            access_mask: 0,
+            inheritance: 0,
+            record_id: None,
+            installed: false,
+        })
+    }
+
+    /// Phase 2: install the ACE on the already-pinned handle. Only called
+    /// after the recovery record is durably committed.
+    fn apply(&mut self, sid: PSID, access_mask: DWORD, inherit: bool) -> Result<()> {
+        ensure!(!sid.is_null(), "ACL grant requires a non-null SID");
+        ensure!(!self.installed, "ACL grant is already installed");
+        let old_dacl = self.original.dacl()?;
         let mut explicit: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
         explicit.grfAccessPermissions = access_mask;
         explicit.grfAccessMode = SET_ACCESS;
@@ -738,11 +811,11 @@ impl AclGrant {
         ensure!(
             error == 0,
             "cannot build merged ACL for {}: Win32 error {error}",
-            path.display()
+            self.object.path().display()
         );
         let error = unsafe {
             SetSecurityInfo(
-                object.handle(),
+                self.object.handle(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
@@ -755,21 +828,36 @@ impl AclGrant {
         ensure!(
             error == 0,
             "cannot install ACL on {}: Win32 error {error}",
-            path.display()
+            self.object.path().display()
         );
-        Ok(Self {
-            object,
-            original,
-            access_mask,
-            inheritance: explicit.grfInheritance,
-            record_id: None,
-        })
+        self.access_mask = access_mask;
+        self.inheritance = explicit.grfInheritance;
+        self.installed = true;
+        if inherit {
+            // Best-effort detection of concurrent subtree mutation after the
+            // ACE is installed. Not a race-freedom claim: if a change is seen,
+            // the ACE is removed and the grant refused.
+            match directory_is_empty(self.object.handle()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = self.restore();
+                    anyhow::bail!(
+                        "directory became non-empty during the inheritable grant; ACE removed"
+                    );
+                }
+                Err(error) => {
+                    let _ = self.restore();
+                    return Err(error).context("cannot re-verify the inheritable directory");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Restore the exact prior DACL through the retained handle. On failure the
     /// saved descriptor is retained for a bounded retry or durable recovery.
     fn restore(&mut self) -> Result<()> {
-        if self.original.sd.is_null() {
+        if !self.installed || self.original.sd.is_null() {
             return Ok(());
         }
         let dacl = self.original.dacl()?;
@@ -786,11 +874,13 @@ impl AclGrant {
             self.object.path().display()
         );
         self.original.release();
+        self.installed = false;
         Ok(())
     }
 
-    fn restored(&self) -> bool {
-        self.original.sd.is_null()
+    /// True while an installed ACE still needs restoration.
+    fn needs_restoration(&self) -> bool {
+        self.installed && !self.original.sd.is_null()
     }
 
     fn object_id(&self) -> ObjectId {
@@ -1066,11 +1156,20 @@ pub struct AppContainerLaunchContext {
     binding: AuthorityBinding,
     recovery: RecoveryStore,
     /// Durable record ids published for this invocation, retired only after
-    /// every ACL is restored.
+    /// restoration and terminal profile cleanup succeed.
     recovery_records: Vec<String>,
-    /// True when every outstanding grant has a verified durable record.
-    recovery_durable: bool,
+    /// Set when process-tree termination is unproven: all ACL restoration is
+    /// then refused until the tree is proven dead.
+    recovery_hold: bool,
     state: LifecycleState,
+}
+
+/// One requested filesystem grant in a batch plan.
+#[derive(Debug, Clone)]
+pub struct GrantSpec {
+    pub path: PathBuf,
+    pub access: FsAccess,
+    pub inherit: bool,
 }
 
 impl AppContainerLaunchContext {
@@ -1109,7 +1208,7 @@ impl AppContainerLaunchContext {
             binding,
             recovery,
             recovery_records: Vec::new(),
-            recovery_durable: false,
+            recovery_hold: false,
             state: LifecycleState::Active,
         })
     }
@@ -1126,9 +1225,24 @@ impl AppContainerLaunchContext {
         self.state
     }
 
-    /// Keep the profile alive for durable recovery: `Drop` will not delete it.
-    pub(crate) fn retain_profile_for_recovery(&mut self) {
-        self.sandbox.disarm_profile();
+    /// Test-only: durable record ids published for this invocation.
+    #[cfg(test)]
+    pub(crate) fn recovery_record_ids(&self) -> &[String] {
+        &self.recovery_records
+    }
+
+    /// Block every ACL restoration because the owned process tree could not
+    /// be proven terminated. Durable records published at grant time remain
+    /// the restart-recovery material.
+    pub(crate) fn hold_for_unproven_termination(&mut self) {
+        self.recovery_hold = true;
+        self.sandbox.suppress_profile_deletion();
+    }
+
+    /// A later verified termination permits normal cleanup again.
+    pub(crate) fn clear_termination_hold(&mut self) {
+        self.recovery_hold = false;
+        self.sandbox.resume_profile_deletion();
     }
 
     /// Reject use if the caller's effective policy is not the policy this
@@ -1141,9 +1255,8 @@ impl AppContainerLaunchContext {
         Ok(())
     }
 
-    /// Install one least-privilege ACE for this invocation and own its
-    /// restoration. The caller's current authority is re-verified and the path
-    /// authorized BEFORE any Windows ACL mutation.
+    /// Plan one grant, durably publish its recovery record, then install the
+    /// ACE. Convenience wrapper over [`AppContainerLaunchContext::plan_grants`].
     pub fn grant(
         &mut self,
         authority: &AuthoritySnapshot,
@@ -1151,18 +1264,135 @@ impl AppContainerLaunchContext {
         access: FsAccess,
         inherit: bool,
     ) -> Result<()> {
+        self.plan_grants(
+            authority,
+            &[GrantSpec {
+                path: path.to_path_buf(),
+                access,
+                inherit,
+            }],
+        )
+    }
+
+    /// Plan every grant of this invocation, durably publish the complete
+    /// recovery plan, and only then mutate ACLs. No modified ACL can exist
+    /// without the durable information required to restore it: a publication
+    /// failure refuses every mutation, and an install failure restores what
+    /// was already installed.
+    pub fn plan_grants(
+        &mut self,
+        authority: &AuthoritySnapshot,
+        specs: &[GrantSpec],
+    ) -> Result<()> {
         ensure!(
             self.state == LifecycleState::Active,
             "grants are closed once cleanup begins"
         );
+        ensure!(!specs.is_empty(), "grant plan must not be empty");
         self.verify_policy(authority)?;
-        let rel = self.binding.authorize(path)?;
-        if inherit {
-            self.binding.authorize_inheritance(&rel)?;
+        let mut planned = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let rel = self.binding.authorize(&spec.path)?;
+            if spec.inherit {
+                self.binding.authorize_inheritance(&rel)?;
+            }
+            self.refuse_overlap(&spec.path)?;
+            planned.push(AclGrant::plan(&spec.path, spec.inherit)?);
         }
-        let grant = AclGrant::install(path, self.sandbox.sid(), access.mask(), inherit)?;
-        self.grants.push(grant);
+        // The complete invocation-level recovery plan is durable BEFORE the
+        // first ACL mutation.
+        let records = self.records_for(&mut planned, specs)?;
+        let publication = self.recovery.publish_batch(&records)?;
+        if !publication.complete() {
+            for record in &records {
+                let _ = self.recovery.retire(&record.record_id);
+            }
+            return Err(anyhow::anyhow!(
+                "durable recovery publication incomplete; refusing ACL mutation: {publication:?}"
+            ));
+        }
+        self.recovery_records
+            .extend(records.iter().map(|record| record.record_id.clone()));
+        for index in 0..planned.len() {
+            let applied = planned[index].apply(
+                self.sandbox.sid(),
+                specs[index].access.mask(),
+                specs[index].inherit,
+            );
+            if let Err(error) = applied {
+                for done in planned[..index].iter_mut().rev() {
+                    let _ = done.restore();
+                }
+                self.retain_progress(planned);
+                return Err(error);
+            }
+        }
+        self.grants.extend(planned);
         Ok(())
+    }
+
+    /// Overlapping grants (same object or ancestor/descendant) are refused:
+    /// their restoration order cannot be proven correct in general.
+    fn refuse_overlap(&self, path: &Path) -> Result<()> {
+        let rel = self.binding.relative(path)?;
+        for grant in &self.grants {
+            let other = self.binding.relative(grant.path())?;
+            ensure!(
+                rel != other
+                    && !rel.starts_with(&format!("{other}/"))
+                    && !other.starts_with(&format!("{rel}/")),
+                "overlapping grants are unsupported: {rel} overlaps {other}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build stable records for a planned batch (the exact ACE to install and
+    /// the exact descriptor to restore).
+    fn records_for(
+        &self,
+        grants: &mut [AclGrant],
+        specs: &[GrantSpec],
+    ) -> Result<Vec<RecoveryRecord>> {
+        let profile_created = self.sandbox.profile_created();
+        let mut records = Vec::with_capacity(grants.len());
+        for (grant, spec) in grants.iter_mut().zip(specs) {
+            let record = RecoveryRecord::new(
+                self.binding.digest.clone(),
+                self.sandbox.sid_string().to_string(),
+                self.sandbox.name().to_string(),
+                profile_created,
+                grant.path().to_path_buf(),
+                grant.object_id(),
+                spec.access.mask(),
+                if spec.inherit {
+                    SUB_CONTAINERS_AND_OBJECTS_INHERIT
+                } else {
+                    NO_INHERITANCE
+                },
+                grant.protected(),
+                grant.original_sd(),
+            )?;
+            grant.record_id = Some(record.record_id.clone());
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    /// Keep only grants whose restoration is still outstanding, retiring the
+    /// records of every grant that is restored or was never installed.
+    fn retain_progress(&mut self, planned: Vec<AclGrant>) {
+        for grant in planned {
+            if grant.needs_restoration() {
+                self.grants.push(grant);
+                continue;
+            }
+            if let Some(id) = grant.record_id.as_deref()
+                && self.recovery.retire(id).is_ok()
+            {
+                self.recovery_records.retain(|kept| kept != id);
+            }
+        }
     }
 
     /// Capabilities borrowing this context. Rejected once cleanup begins.
@@ -1176,20 +1406,28 @@ impl AppContainerLaunchContext {
         })
     }
 
-    /// Explicit, observable cleanup. Restores every DACL in reverse order with
-    /// bounded retries, publishes durable recovery for any failure, retires
-    /// records after a successful retry, and deletes the profile only when this
-    /// invocation created it and no record remains. `Complete` is idempotent.
+    /// Explicit, observable cleanup. Restores every installed DACL in reverse
+    /// order with bounded retries, confirms terminal profile cleanup, and only
+    /// then retires the durable invocation records. A recovery hold (unproven
+    /// process termination) refuses all ACL restoration. `Complete` is
+    /// idempotent.
     pub fn cleanup(&mut self) -> Result<()> {
         if self.state == LifecycleState::Complete {
             return Ok(());
         }
+        if self.recovery_hold {
+            return Err(anyhow::anyhow!(
+                "cleanup held: the owned process tree is not proven terminated"
+            ));
+        }
         if self.state == LifecycleState::Active {
             self.state = LifecycleState::CleanupPending;
         }
+        // Competing live cleanup/recovery must not interleave on one store.
+        let _lock = self.recovery.lock()?;
         let mut first_error: Option<anyhow::Error> = None;
         for grant in self.grants.iter_mut().rev() {
-            if grant.restored() {
+            if !grant.needs_restoration() {
                 continue;
             }
             let mut last: Option<anyhow::Error> = None;
@@ -1206,31 +1444,18 @@ impl AppContainerLaunchContext {
                 first_error.get_or_insert(error);
             }
         }
-        self.grants.retain(|grant| !grant.restored());
+        self.grants.retain(|grant| grant.needs_restoration());
         if !self.grants.is_empty() {
-            // Ownership is not released until every outstanding grant has a
-            // verified durable record.
-            self.recovery_durable = false;
-            match self.publish_recovery() {
-                Ok(publication) => {
-                    self.recovery_durable = publication.all_durable();
-                    if !publication.complete() {
-                        first_error.get_or_insert_with(|| {
-                            anyhow::anyhow!("recovery publication incomplete: {publication:?}")
-                        });
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(error = %error, "cannot publish AppContainer recovery records");
-                    first_error.get_or_insert(error);
-                }
-            }
             return Err(
                 first_error.unwrap_or_else(|| anyhow::anyhow!("ACL restoration unresolved"))
             );
         }
-        // Every DACL is restored: retire this invocation's records before the
-        // profile can be deleted (a live record must always keep its profile).
+        // Every DACL is restored. Confirm terminal cleanup before the durable
+        // invocation state is retired: a failed profile deletion stays
+        // recoverable instead of being reported as success.
+        if let Err(error) = self.sandbox.delete_owned_profile() {
+            return Err(error);
+        }
         for id in self.recovery_records.clone() {
             match self.recovery.retire(&id) {
                 Ok(()) => self.recovery_records.retain(|kept| kept != &id),
@@ -1239,58 +1464,11 @@ impl AppContainerLaunchContext {
                 }
             }
         }
-        if self.recovery_records.is_empty()
-            && let Err(error) = self.sandbox.delete_owned_profile()
-        {
-            first_error.get_or_insert(error);
+        if let Some(error) = first_error {
+            return Err(error);
         }
-        if first_error.is_none() && !self.sandbox.profile_created() {
-            self.state = LifecycleState::Complete;
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// Build one stable record per outstanding grant and publish the batch.
-    /// Stable ids mean a retry never duplicates recovery material.
-    fn publish_recovery(&mut self) -> Result<BatchPublication> {
-        let profile_created = self.sandbox.profile_created();
-        let mut records = Vec::with_capacity(self.grants.len());
-        for grant in &mut self.grants {
-            let record = match grant
-                .record_id
-                .as_deref()
-                .and_then(|id| self.recovery.load(id).ok())
-            {
-                Some(existing) => existing,
-                None => {
-                    let record = RecoveryRecord::new(
-                        self.binding.digest.clone(),
-                        self.sandbox.sid_string().to_string(),
-                        self.sandbox.name().to_string(),
-                        profile_created,
-                        grant.path().to_path_buf(),
-                        grant.object_id(),
-                        grant.access_mask,
-                        grant.inheritance,
-                        grant.protected(),
-                        grant.original_sd(),
-                    )?;
-                    grant.record_id = Some(record.record_id.clone());
-                    record
-                }
-            };
-            records.push(record);
-        }
-        let publication = self.recovery.publish_batch(&records)?;
-        for record in records.iter().take(publication.durable) {
-            if !self.recovery_records.contains(&record.record_id) {
-                self.recovery_records.push(record.record_id.clone());
-            }
-        }
-        Ok(publication)
+        self.state = LifecycleState::Complete;
+        Ok(())
     }
 }
 
@@ -1299,32 +1477,29 @@ impl Drop for AppContainerLaunchContext {
         if self.state == LifecycleState::Complete {
             return;
         }
-        // Bounded best-effort cleanup; any unresolved restoration is published
-        // before the in-memory owner is destroyed.
+        if self.recovery_hold {
+            // Termination is unproven: restoring ACLs could affect a live
+            // tree. The profile owner is suppressed, and the durable records
+            // published at grant time remain the restart-recovery material.
+            tracing::error!(
+                "retaining AppContainer ACLs and profile; process-tree termination is unproven"
+            );
+            return;
+        }
+        // Bounded best-effort cleanup; the durable plan was published before
+        // any mutation, so no in-memory copy is the last recovery material.
         if let Err(error) = self.cleanup() {
             tracing::error!(error = %error, "AppContainer cleanup unresolved at drop");
         }
         if !self.grants.is_empty() || !self.recovery_records.is_empty() {
-            let retained_grants = self.grants.len();
-            let retained_records = self.recovery_records.len();
-            // R1: a profile required by unresolved recovery is never deleted
-            // by the owner's Drop path.
-            self.sandbox.disarm_profile();
-            if !self.recovery_durable && !self.grants.is_empty() {
-                // No verified durable record for every outstanding grant:
-                // preserve ownership instead of freeing the last copy.
-                for grant in self.grants.drain(..) {
-                    std::mem::forget(grant);
-                }
-                tracing::error!(
-                    "retaining in-memory ACL recovery material; durable publication incomplete"
-                );
-            }
             tracing::error!(
-                retained_grants,
-                retained_records,
+                retained_grants = self.grants.len(),
+                retained_records = self.recovery_records.len(),
                 "retaining AppContainer profile; ACL recovery is outstanding"
             );
+            // A profile required by unresolved recovery is never deleted by
+            // the owner's Drop path.
+            self.sandbox.disarm_profile();
         }
     }
 }
@@ -1531,5 +1706,265 @@ mod unit_tests {
             "recovery finalizes the creator-owned profile"
         );
         inject_restore_failures(0);
+    }
+
+    fn acl_sddl(path: &Path) -> String {
+        use winapi::shared::minwindef::DWORD;
+        use winapi::shared::sddl::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use winapi::um::aclapi::GetNamedSecurityInfoW;
+        use winapi::um::winbase::LocalFree;
+        use winapi::um::winnt::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+        let mut path_w = wide_path(path);
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut acl: *mut ACL = std::ptr::null_mut();
+        let error = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut acl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(error, 0, "GetNamedSecurityInfoW");
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1 as DWORD,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0);
+        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        let result = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) }).unwrap();
+        unsafe {
+            LocalFree(text as *mut _);
+            LocalFree(sd as *mut _);
+        }
+        result
+    }
+
+    fn all_paths_authority() -> AuthoritySnapshot {
+        let mut authority = snapshot(None);
+        authority.allowed_paths.clear();
+        authority.forbidden_paths.clear();
+        authority.policy_digest = Some(authority_digest(&authority));
+        authority
+    }
+
+    fn unit_store(root: &Path) -> RecoveryStore {
+        RecoveryStore::open(&root.join("records")).expect("store")
+    }
+
+    #[test]
+    fn incomplete_publication_never_mutates_an_acl() {
+        use crate::workflow::appcontainer_recovery::inject_publication_failure;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let first = workspace.path().join("first.txt");
+        let second = workspace.path().join("second.txt");
+        std::fs::write(&first, b"x").expect("first");
+        std::fs::write(&second, b"x").expect("second");
+        let first_before = acl_sddl(&first);
+        let second_before = acl_sddl(&second);
+        let authority = all_paths_authority();
+        let mut context = AppContainerLaunchContext::install_with_recovery(
+            "p388-pub",
+            &authority,
+            workspace.path(),
+            unit_store(recovery.path()),
+        )
+        .expect("context");
+        let specs = [
+            GrantSpec {
+                path: first.clone(),
+                access: FsAccess::Read,
+                inherit: false,
+            },
+            GrantSpec {
+                path: second.clone(),
+                access: FsAccess::Read,
+                inherit: false,
+            },
+        ];
+        for failure in [Some(0), Some(1)] {
+            inject_publication_failure(failure, None);
+            assert!(
+                context.plan_grants(&authority, &specs).is_err(),
+                "an incomplete publication refuses mutation"
+            );
+            inject_publication_failure(None, None);
+            assert_eq!(acl_sddl(&first), first_before, "no unjournaled mutation");
+            assert_eq!(acl_sddl(&second), second_before, "no unjournaled mutation");
+            assert!(
+                unit_store(recovery.path())
+                    .pending()
+                    .expect("pending")
+                    .is_empty(),
+                "staged records are retired on refusal"
+            );
+        }
+        context
+            .plan_grants(&authority, &specs)
+            .expect("authorized plan");
+        context.cleanup().expect("cleanup");
+    }
+
+    #[test]
+    fn durable_plan_survives_owner_destruction() {
+        use crate::workflow::appcontainer_recovery::RecoveryOutcome;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let file = workspace.path().join("subject.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let baseline = acl_sddl(&file);
+        let authority = all_paths_authority();
+        let mut context = AppContainerLaunchContext::install_with_recovery(
+            "p388-restart",
+            &authority,
+            workspace.path(),
+            unit_store(recovery.path()),
+        )
+        .expect("context");
+        let profile = context.profile_name().to_string();
+        context
+            .grant(&authority, &file, FsAccess::Read, false)
+            .expect("grant");
+        let record_id = context.recovery_record_ids()[0].clone();
+        // Simulate abrupt process death: no Drop cleanup runs. Recovery must
+        // come from the durable record, never from unreachable memory.
+        std::mem::forget(context);
+        let store = unit_store(recovery.path());
+        assert_eq!(
+            store.recover(&record_id, 3).expect("durable recovery"),
+            RecoveryOutcome::Recovered
+        );
+        assert_eq!(acl_sddl(&file), baseline, "original DACL restored");
+        assert!(!profile_exists(&profile), "creator-owned profile finalized");
+    }
+
+    #[test]
+    fn successful_in_memory_retry_retires_records() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let recovery = tempfile::tempdir().expect("recovery");
+        let file = workspace.path().join("subject.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let authority = all_paths_authority();
+        let mut context = AppContainerLaunchContext::install_with_recovery(
+            "p388-retry",
+            &authority,
+            workspace.path(),
+            unit_store(recovery.path()),
+        )
+        .expect("context");
+        context
+            .grant(&authority, &file, FsAccess::Read, false)
+            .expect("grant");
+        inject_restore_failures(64);
+        assert!(context.cleanup().is_err(), "restoration fails");
+        inject_restore_failures(0);
+        context.cleanup().expect("retry succeeds");
+        assert!(
+            unit_store(recovery.path())
+                .pending()
+                .expect("pending")
+                .is_empty(),
+            "the retry retires the durable records"
+        );
+    }
+
+    #[test]
+    fn directory_page_parser_rejects_malformed_records() {
+        use winapi::um::fileapi::FILE_ID_BOTH_DIR_INFO;
+
+        let header = std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>();
+        let name_offset = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+        assert!(directory_page_is_empty(&[]).expect("empty page"));
+        assert!(
+            directory_page_is_empty(&vec![0u8; header - 1]).is_err(),
+            "a short header is rejected"
+        );
+        let mut words = vec![0u64; header.div_ceil(8) * 3];
+        {
+            let base = words.as_mut_ptr() as *mut u8;
+            let info = unsafe { &mut *(base as *mut FILE_ID_BOTH_DIR_INFO) };
+            info.NextEntryOffset = (words.len() * 8) as u32 + 8;
+            info.FileNameLength = 2;
+            unsafe {
+                *(base.add(name_offset) as *mut u16) = b'.' as u16;
+            }
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+        assert!(
+            directory_page_is_empty(bytes).is_err(),
+            "next offset out of bounds"
+        );
+        let mut words = vec![0u64; header.div_ceil(8)];
+        {
+            let info = unsafe { &mut *(words.as_mut_ptr() as *mut FILE_ID_BOTH_DIR_INFO) };
+            info.NextEntryOffset = 0;
+            info.FileNameLength = 64;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+        assert!(
+            directory_page_is_empty(bytes).is_err(),
+            "name length out of bounds"
+        );
+        // A well-formed page of dot entries is empty...
+        let mut words = vec![0u64; header.div_ceil(8) * 2];
+        unsafe {
+            let base = words.as_mut_ptr() as *mut u8;
+            let first = &mut *(base as *mut FILE_ID_BOTH_DIR_INFO);
+            first.NextEntryOffset = header as u32;
+            first.FileNameLength = 2;
+            *(base.add(name_offset) as *mut u16) = b'.' as u16;
+            let second = &mut *(base.add(header) as *mut FILE_ID_BOTH_DIR_INFO);
+            second.NextEntryOffset = 0;
+            second.FileNameLength = 4;
+            let name = base.add(header + name_offset) as *mut u16;
+            *name = b'.' as u16;
+            *name.add(1) = b'.' as u16;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+        assert!(directory_page_is_empty(bytes).expect("dot page"));
+        // ...but a real child name is not.
+        let mut words = vec![0u64; header.div_ceil(8)];
+        unsafe {
+            let base = words.as_mut_ptr() as *mut u8;
+            let info = &mut *(base as *mut FILE_ID_BOTH_DIR_INFO);
+            info.NextEntryOffset = 0;
+            info.FileNameLength = 2;
+            *(base.add(name_offset) as *mut u16) = b'x' as u16;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+        assert!(!directory_page_is_empty(bytes).expect("child page"));
+    }
+
+    #[test]
+    fn directory_enumeration_detects_entries_beyond_one_page() {
+        let dir = tempfile::tempdir().expect("dir");
+        for index in 0..800 {
+            std::fs::write(dir.path().join(format!("entry-{index:04}.txt")), b"x").expect("entry");
+        }
+        let object = ObjectHandle::open(dir.path()).expect("open");
+        assert!(
+            !directory_is_empty(object.handle()).expect("enumerate"),
+            "an overflowed page is non-empty"
+        );
     }
 }

@@ -333,12 +333,43 @@ impl RecoveryStore {
             .count())
     }
 
+    /// Exclusive advisory lock over one recovery store, held across
+    /// restore/finalize/retire so live cleanup and recovery cannot interleave.
+    pub fn lock(&self) -> Result<StoreLock> {
+        use winapi::um::fileapi::{CreateFileW, OPEN_ALWAYS};
+        use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+        use winapi::um::winnt::{FILE_ATTRIBUTE_NORMAL, GENERIC_READ, GENERIC_WRITE};
+
+        let mut path_w = wide(&self.root.join(".recovery.lock").to_string_lossy());
+        let handle = unsafe {
+            CreateFileW(
+                path_w.as_mut_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0, // no sharing: a competing cleanup/recovery fails closed
+                std::ptr::null_mut(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        ensure!(
+            !handle.is_null() && handle != INVALID_HANDLE_VALUE,
+            "competing recovery or cleanup is active on {}: {}",
+            self.root.display(),
+            std::io::Error::last_os_error()
+        );
+        Ok(StoreLock { handle })
+    }
+
     /// Explicit bounded recovery. The object identity and the profile-derived
-    /// SID must still match the record before any DACL is touched. After the
-    /// last record for a creator-owned profile is retired, the profile is
-    /// finalized.
+    /// SID must still match the record before any DACL is touched. The record
+    /// is retired only after restoration AND creator-owned profile deletion
+    /// succeed, so an incomplete finalization is never reported as recovered.
     pub fn recover(&self, id: &str, max_attempts: usize) -> Result<RecoveryOutcome> {
+        let _lock = self.lock()?;
         if !self.path_for(id).exists() && !self.staged_path_for(id).exists() {
+            // A record disappears only at terminal retirement, after both
+            // restoration and finalization succeeded.
             return Ok(RecoveryOutcome::AlreadyRecovered);
         }
         let record = self.load(id)?;
@@ -366,28 +397,48 @@ impl RecoveryStore {
             "cannot restore recovered DACL: Win32 error {code}"
         );
         drop(object);
-        self.retire(id)?;
+        // Finalize first: the record is the only durable proof that the
+        // creator-owned profile still needs deletion.
         self.finalize_profile(&record)?;
+        self.retire(id)?;
         Ok(RecoveryOutcome::Recovered)
     }
 
     /// Delete a profile only when the record proves this owner created it and
-    /// no corresponding record remains. A still-missing profile is final.
+    /// no other record for the profile remains. A still-missing profile is
+    /// final; every other failure is returned so the record is retained.
     fn finalize_profile(&self, record: &RecoveryRecord) -> Result<()> {
-        if !record.profile_created_by_owner || self.pending_for_profile(&record.profile_name)? != 0
-        {
+        if !record.profile_created_by_owner || self.pending_for_profile(&record.profile_name)? > 1 {
             return Ok(());
         }
         let name_w = wide(&record.profile_name);
-        let code = bounded_retry(|| unsafe { DeleteAppContainerProfile(name_w.as_ptr()) }, 2);
-        if code != 0 {
-            tracing::warn!(
-                hresult = %format!("{code:#010x}"),
-                profile = %record.profile_name,
-                "AppContainer profile finalization deferred; record is retired"
-            );
+        #[cfg(test)]
+        if FORCE_FINALIZE_FAILURE.with(|cell| cell.get()) {
+            anyhow::bail!("forced profile finalization failure (test injection)");
         }
+        let code = bounded_retry(|| unsafe { DeleteAppContainerProfile(name_w.as_ptr()) }, 2);
+        // ERROR_FILE_NOT_FOUND / PATH_NOT_FOUND / NOT_FOUND: already final.
+        let already_gone = matches!(code as u32, 0x8007_0002 | 0x8007_0003 | 0x8007_0490);
+        ensure!(
+            code == 0 || already_gone,
+            "cannot finalize AppContainer profile {}: HRESULT {code:#010x}",
+            record.profile_name
+        );
         Ok(())
+    }
+}
+
+/// Exclusive lock token; released on drop.
+pub struct StoreLock {
+    handle: winapi::shared::ntdef::HANDLE,
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { winapi::um::handleapi::CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
     }
 }
 
@@ -420,6 +471,13 @@ fn valid_record_id(id: &str) -> bool {
 std::thread_local! {
     static STAGE_FAIL_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     static COMMIT_FAIL_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static FORCE_FINALIZE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only fault injection for profile finalization.
+#[cfg(test)]
+pub(crate) fn force_finalize_failure(force: bool) {
+    FORCE_FINALIZE_FAILURE.with(|cell| cell.set(force));
 }
 
 /// Test-only fault injection for publication phases.
@@ -440,7 +498,8 @@ fn injected_failure(commit: bool, index: usize) -> bool {
 }
 
 #[cfg(test)]
-fn inject_publication_failure(stage_at: Option<usize>, commit_at: Option<usize>) {
+#[cfg(test)]
+pub(crate) fn inject_publication_failure(stage_at: Option<usize>, commit_at: Option<usize>) {
     STAGE_FAIL_AT.with(|cell| cell.set(stage_at.unwrap_or(usize::MAX)));
     COMMIT_FAIL_AT.with(|cell| cell.set(commit_at.unwrap_or(usize::MAX)));
 }
@@ -673,6 +732,188 @@ mod unit_tests {
         for record in &records {
             store.retire(&record.record_id).expect("retire");
         }
+        assert!(store.pending().expect("pending").is_empty());
+    }
+
+    fn profile_exists(name: &str) -> bool {
+        use winapi::um::securitybaseapi::FreeSid;
+        use winapi::um::userenv::{CreateAppContainerProfile, DeleteAppContainerProfile};
+        let name_w = wide(name);
+        let mut sid = std::ptr::null_mut();
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name_w.as_ptr(),
+                name_w.as_ptr(),
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr == 0 {
+            unsafe {
+                DeleteAppContainerProfile(name_w.as_ptr());
+                FreeSid(sid);
+            }
+            false
+        } else {
+            true
+        }
+    }
+
+    fn file_sd(path: &Path) -> Vec<u8> {
+        use winapi::um::aclapi::GetNamedSecurityInfoW;
+        use winapi::um::securitybaseapi::GetSecurityDescriptorLength;
+        use winapi::um::winbase::LocalFree;
+        use winapi::um::winnt::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+        let mut path_w = wide(&path.to_string_lossy());
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut acl: *mut winapi::um::winnt::ACL = std::ptr::null_mut();
+        let error = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                winapi::um::accctrl::SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut acl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(error, 0, "GetNamedSecurityInfoW");
+        let len = unsafe { GetSecurityDescriptorLength(sd) } as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(sd as *const u8, len) }.to_vec();
+        unsafe { LocalFree(sd as *mut _) };
+        bytes
+    }
+
+    fn record(file: &Path, profile: &str, sid: &str, created: bool) -> RecoveryRecord {
+        RecoveryRecord::new(
+            "d".repeat(64),
+            sid.to_string(),
+            profile.to_string(),
+            created,
+            file.to_path_buf(),
+            ObjectId::of_path(file).expect("identity"),
+            winapi::um::winnt::FILE_GENERIC_READ,
+            0,
+            false,
+            file_sd(file),
+        )
+        .expect("record")
+    }
+
+    fn real_profile() -> crate::workflow::appcontainer::AppContainerSandbox {
+        crate::workflow::appcontainer::AppContainerSandbox::create(&format!(
+            "p388-unit-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .expect("profile")
+    }
+
+    #[test]
+    fn multi_grant_recovery_finalizes_only_after_the_last_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RecoveryStore::open(&dir.path().join("recovery")).expect("store");
+        let sandbox = real_profile();
+        let profile = sandbox.name().to_string();
+        let sid = sandbox.sid_string().to_string();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, b"x").expect("first");
+        std::fs::write(&second, b"x").expect("second");
+        let first_record = record(&first, &profile, &sid, true);
+        let second_record = record(&second, &profile, &sid, true);
+        store.persist(&first_record).expect("persist");
+        store.persist(&second_record).expect("persist");
+        assert_eq!(
+            store.recover(&first_record.record_id, 2).expect("first"),
+            RecoveryOutcome::Recovered
+        );
+        assert!(
+            profile_exists(&profile),
+            "profile kept while another record remains"
+        );
+        assert_eq!(
+            store.recover(&second_record.record_id, 2).expect("second"),
+            RecoveryOutcome::Recovered
+        );
+        assert!(
+            !profile_exists(&profile),
+            "the last record finalizes the creator-owned profile"
+        );
+    }
+
+    #[test]
+    fn recovery_never_deletes_a_non_owner_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RecoveryStore::open(&dir.path().join("recovery")).expect("store");
+        let sandbox = real_profile();
+        let profile = sandbox.name().to_string();
+        let file = dir.path().join("subject.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let record = record(&file, &profile, sandbox.sid_string(), false);
+        store.persist(&record).expect("persist");
+        assert_eq!(
+            store.recover(&record.record_id, 2).expect("recover"),
+            RecoveryOutcome::Recovered
+        );
+        assert!(
+            profile_exists(&profile),
+            "a non-owner profile must never be deleted by recovery"
+        );
+    }
+
+    #[test]
+    fn finalization_failure_is_explicit_and_retryable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RecoveryStore::open(&dir.path().join("recovery")).expect("store");
+        let sandbox = real_profile();
+        let profile = sandbox.name().to_string();
+        let file = dir.path().join("subject.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let record = record(&file, &profile, sandbox.sid_string(), true);
+        store.persist(&record).expect("persist");
+        force_finalize_failure(true);
+        assert!(
+            store.recover(&record.record_id, 2).is_err(),
+            "finalization failure is explicit, never AlreadyRecovered"
+        );
+        force_finalize_failure(false);
+        assert!(
+            store.load(&record.record_id).is_ok(),
+            "the durable record is retained after a failed finalization"
+        );
+        assert_eq!(
+            store.recover(&record.record_id, 2).expect("retry"),
+            RecoveryOutcome::Recovered
+        );
+        assert!(!profile_exists(&profile), "the retry finalizes the profile");
+    }
+
+    #[test]
+    fn recovery_after_profile_deletion_before_record_retirement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RecoveryStore::open(&dir.path().join("recovery")).expect("store");
+        let sandbox = real_profile();
+        let profile = sandbox.name().to_string();
+        let file = dir.path().join("subject.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let record = record(&file, &profile, sandbox.sid_string(), true);
+        store.persist(&record).expect("persist");
+        // Simulate a crash after profile deletion but before record retirement.
+        drop(sandbox);
+        assert!(
+            !profile_exists(&profile),
+            "the profile is gone before the record is retired"
+        );
+        assert_eq!(
+            store.recover(&record.record_id, 2).expect("recover"),
+            RecoveryOutcome::Recovered,
+            "a missing profile is final, not an error and not AlreadyRecovered"
+        );
         assert!(store.pending().expect("pending").is_empty());
     }
 }
