@@ -1219,10 +1219,17 @@ mod bounded_writer_tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let payload = json!({"jsonrpc": "2.0", "id": "blk-2", "method": "initialize", "params": { "pad": "a".repeat(1_000_000) }});
-        let err = std::thread::scope(|scope| {
+        let (writer, err) = std::thread::scope(|scope| {
             let cancel_clone = Arc::clone(&cancel);
-            let handle =
-                scope.spawn(|| super::send_line(&writer, &payload, deadline, &cancel_clone));
+            let handle = scope.spawn(move || {
+                // Own the writer in the scoped thread: `BoundedStdinWriter`
+                // contains an `mpsc::Receiver`, which is `Send` but not `Sync`,
+                // so a shared reference cannot cross the thread boundary. The
+                // writer is returned with the result so the caller can still
+                // shut it down and join it explicitly.
+                let result = super::send_line(&writer, &payload, deadline, &cancel_clone);
+                (writer, result)
+            });
             // Let the writer reach the blocked write, then cancel.
             std::thread::sleep(Duration::from_millis(50));
             cancel.store(true, Ordering::SeqCst);
